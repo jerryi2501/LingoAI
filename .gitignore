@@ -1,0 +1,33 @@
+# Secrets — never commit API keys
+.env
+.env.*
+!.env.example
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# Node
+node_modules/
+dist/
+
+# PoC outputs (recordings, measurement results)
+poc/samples/*
+!poc/samples/.gitkeep
+poc/results/*
+!poc/results/.gitkeep
+
+# OS / editor / Office temp files
+Thumbs.db
+.DS_Store
+~$*
+.vscode/
+
+# Meeting recordings (voices of meeting participants) — never commit
+backend/recordings/
+
+# School materials (not ours to publish) and private working notes
+docs/reference/
+CLAUDE.md
