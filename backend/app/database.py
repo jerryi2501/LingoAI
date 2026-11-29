@@ -1,0 +1,496 @@
+"""
+    ファイル名: database.py
+    作成日:     2026/11/18
+    作成者:     nguyen dinh thai
+    内容:       MySQL（lingoai データベース）とのやりとり
+                ・get_connection()    MySQL に接続する
+                ・check_connection()  接続できるか確認する（python -m app.database で実行）
+                ・create_meeting()    会議を1件登録する
+                ・save_subtitles()    字幕の行をまとめて保存する（あれば更新）
+                ・end_meeting()       会議を終了にする
+                ・save_audio_path()   録音ファイルの場所を記録する
+                ・get_meeting()       会議を1件読む
+                ・get_subtitles()     会議の字幕を全部読む
+                ・set_meeting_status() 会議の状態を変える
+                ・save_summary()      会議のまとめ（文字起こし・決定事項・TODO・×の解説）を保存する
+"""
+
+# ▼▼ ライブラリの読み込み ▼▼ ---------------------------
+# Python に最初から入っているもの
+import os
+
+# あとからインストールしたもの
+import mysql.connector
+from dotenv import load_dotenv
+from mysql.connector.constants import ClientFlag
+# ▲▲ ライブラリの読み込み ▲▲ ---------------------------
+
+
+# backend/.env を読み込む（DB_HOST などが使えるようになる）
+load_dotenv()
+
+# ▼▼ 設定値 ▼▼ -----------------------------------------
+# データベース情報（パスワードは .env だけに書く）
+DB_HOST = os.getenv("DB_HOST")
+DB_NAME = os.getenv("DB_NAME")
+DB_USER = os.getenv("DB_USER")
+DB_PASSWORD = os.getenv("DB_PASSWORD")
+
+USER_ID = 1   # ログイン機能（Could）ができるまでは、ユーザーID＝1 の人だけが使う
+# ▲▲ 設定値 ▲▲ -----------------------------------------
+
+
+# ==================================================
+# MySQL に接続する
+#   戻り値: 接続（オートコミットは無効。最後に commit か rollback をする）
+# ==================================================
+def get_connection():
+    # 【処理1】データベース情報を指定して、MySQL に接続する
+    #         （Java の DriverManager.getConnection と同じ役わり）
+    conn = mysql.connector.connect(
+        host=DB_HOST,
+        database=DB_NAME,
+        user=DB_USER,
+        password=DB_PASSWORD,
+        charset="utf8mb4",          # 日本語・ベトナム語を正しく保存する文字コード
+        client_flags=[ClientFlag.FOUND_ROWS],   # UPDATE の件数を「WHERE に合った行の数」で数える（Java の JDBC と同じ）
+    )
+
+    # 【処理2】オートコミットを無効にする（授業と同じ：最後に自分で commit する）
+    conn.autocommit = False
+    return conn
+
+
+# ==================================================
+# 接続できるか確認する（SELECT だけなので、データは変わらない）
+# ==================================================
+def check_connection():
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】MySQL のバージョンを表示する
+        sql = "SELECT VERSION()"
+        print(sql)
+        cursor.execute(sql)
+        row = cursor.fetchone()
+        print("MySQL のバージョン：" + row[0])
+
+        # 【処理3】テーブルの一覧を表示する
+        sql = "SHOW TABLES"
+        print(sql)
+        cursor.execute(sql)
+        rows = cursor.fetchall()
+        for i in range(len(rows)):
+            print("テーブル：" + rows[i][0])
+
+        # 【処理4】ユーザー表のデータを表示する
+        sql = ""
+        sql += "SELECT id, name, created_at "
+        sql += "FROM users "
+        sql += "ORDER BY id"
+        print(sql)
+        cursor.execute(sql)
+        rows = cursor.fetchall()
+        for i in range(len(rows)):
+            print("ユーザー：" + str(rows[i][0]) + "　" + rows[i][1] + "　" + str(rows[i][2]))
+
+    finally:
+        # 【処理5】MySQL との接続を切断する（エラーのときも必ず切断する）
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+# ==================================================
+# 会議を1件登録する（「会議を開始」を押したとき）
+#   引数:   title        会議名
+#           target_lang  訳す先の言語コード（例: "vi"）
+#           my_name      自分の名前（呼ばれたら知らせるため。なしは None）
+#   戻り値: 登録した会議のID
+# ==================================================
+def create_meeting(title, target_lang, my_name):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】INSERT 文を作って実行する（値は %s にして、あとから渡す）
+        #         状態（live）と開始日時（現在日時）は、テーブルの初期値が入る
+        sql = ""
+        sql += "INSERT INTO meetings (user_id, title, target_lang, my_name) "
+        sql += "VALUES (%s, %s, %s, %s)"
+        print(sql)
+        cursor.execute(sql, (USER_ID, title, target_lang, my_name))
+
+        # 【処理3】自動採番された会議IDを受け取る
+        meeting_id = cursor.lastrowid
+
+        # 【処理4】正常終了ならコミット
+        conn.commit()
+        return meeting_id
+
+    except Exception as error:
+        # 【処理5】エラーの場合は、ロールバックを行う
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理6】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 字幕の行をまとめて保存する（会議中に30秒ごと・会議の終わりに呼ばれる）
+#   ・まだない行は追加し、もうある行（同じ会議ID＋行番号）は内容を更新する
+#   引数:   meeting_id  会議ID
+#           rows        字幕の行のリスト（行番号・話した人・時刻・原文・訳文・★・×）
+#   戻り値: 保存した行の数
+# ==================================================
+def save_subtitles(meeting_id, rows):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】INSERT 文を作る
+        #         「ON DUPLICATE KEY UPDATE」：会議ID＋行番号（UNIQUE）がもうあれば、INSERT ではなく UPDATE する
+        #         「AS new」：追加しようとした値に new という名前を付けて、UPDATE で使う
+        sql = ""
+        sql += "INSERT INTO subtitles "
+        sql += "(meeting_id, row_no, speaker, elapsed_sec, original_text, translated_text, is_important, is_unclear) "
+        sql += "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) AS new "
+        sql += "ON DUPLICATE KEY UPDATE "
+        sql += "original_text = new.original_text, "
+        sql += "translated_text = new.translated_text, "
+        sql += "is_important = new.is_important, "
+        sql += "is_unclear = new.is_unclear"
+        print(sql + "　（" + str(len(rows)) + " 行）")
+
+        # 【処理3】1行ずつ実行する
+        for i in range(len(rows)):
+            row = rows[i]
+            # 訳文がまだないときは、空の文字ではなく NULL を入れる
+            translated_text = row.translated_text
+            if translated_text == "":
+                translated_text = None
+            cursor.execute(sql, (
+                meeting_id,
+                row.row_no,
+                row.speaker,
+                row.elapsed_sec,
+                row.original_text,
+                translated_text,
+                row.is_important,
+                row.is_unclear,
+            ))
+
+        # 【処理4】正常終了ならコミット（全部の行が保存できたときだけ確定する）
+        conn.commit()
+        return len(rows)
+
+    except Exception as error:
+        # 【処理5】エラーの場合は、ロールバックを行う（途中まで保存した行も取り消す）
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理6】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議を終了にする（終了日時を記録する）
+#   戻り値: 更新した行の数（0 なら、その会議IDはない）
+# ==================================================
+def end_meeting(meeting_id):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】UPDATE 文を作って実行する
+        #         状態は summarizing（まとめ中）にする。まとめができたら done になる
+        sql = ""
+        sql += "UPDATE meetings "
+        sql += "SET status = 'summarizing', ended_at = NOW() "
+        sql += "WHERE id = %s"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+        count = cursor.rowcount
+
+        # 【処理3】正常終了ならコミット
+        conn.commit()
+        return count
+
+    except Exception as error:
+        # 【処理4】エラーの場合は、ロールバックを行う
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理5】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+# ==================================================
+# 録音ファイルの場所を記録する
+#   引数:   meeting_id  会議ID
+#           audio_path  録音ファイルの場所（例: "recordings/meeting_3.webm"）
+#   戻り値: 更新した行の数（0 なら、その会議IDはない）
+# ==================================================
+def save_audio_path(meeting_id, audio_path):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】UPDATE 文を作って実行する
+        sql = ""
+        sql += "UPDATE meetings "
+        sql += "SET audio_path = %s "
+        sql += "WHERE id = %s"
+        print(sql)
+        cursor.execute(sql, (audio_path, meeting_id))
+        count = cursor.rowcount
+
+        # 【処理3】正常終了ならコミット
+        conn.commit()
+        return count
+
+    except Exception as error:
+        # 【処理4】エラーの場合は、ロールバックを行う
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理5】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議を1件読む
+#   戻り値: 会議の情報（dict。例: meeting["audio_path"]）／ なければ None
+# ==================================================
+def get_meeting(meeting_id):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        #         dictionary=True：結果を row[0] ではなく row["title"] のように列名で読めるようにする
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # 【処理2】SELECT 文を作って実行する
+        sql = ""
+        sql += "SELECT id, title, target_lang, my_name, status, started_at, ended_at, "
+        sql += "audio_path, transcript, decisions "
+        sql += "FROM meetings "
+        sql += "WHERE id = %s"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理3】1件だけ受け取って返す
+        return cursor.fetchone()
+
+    finally:
+        # 【処理4】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議の字幕を全部読む（行番号の順）
+#   戻り値: 字幕の行のリスト（1行は dict）
+# ==================================================
+def get_subtitles(meeting_id):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # 【処理2】SELECT 文を作って実行する
+        sql = ""
+        sql += "SELECT id, row_no, speaker, elapsed_sec, original_text, translated_text, is_important, is_unclear "
+        sql += "FROM subtitles "
+        sql += "WHERE meeting_id = %s "
+        sql += "ORDER BY row_no"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理3】全部受け取って返す
+        return cursor.fetchall()
+
+    finally:
+        # 【処理4】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議の状態を変える（例: "summarizing"・"error"）
+# ==================================================
+def set_meeting_status(meeting_id, status):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】UPDATE 文を作って実行する
+        sql = ""
+        sql += "UPDATE meetings "
+        sql += "SET status = %s "
+        sql += "WHERE id = %s"
+        print(sql)
+        cursor.execute(sql, (status, meeting_id))
+        count = cursor.rowcount
+
+        # 【処理3】正常終了ならコミット
+        conn.commit()
+        return count
+
+    except Exception as error:
+        # 【処理4】エラーの場合は、ロールバックを行う
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理5】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議のまとめを保存する（文字起こし・決定事項・TODO・×の解説）
+#   ・同じ会議のまとめを作り直すときのために、古い TODO と解説は先に消す
+#   ・全部保存できたときだけ確定する（途中で失敗したら、全部取り消す）
+#   引数:   meeting_id       会議ID
+#           result           AI が作ったまとめ（summary.py の SummaryResult）
+#           unclear_row_nos  ×を付けた行の行番号（×の解説と同じ順番）
+# ==================================================
+def save_summary(meeting_id, result, unclear_row_nos):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】古い ×の解説 と TODO を消す（作り直しのとき）
+        sql = ""
+        sql += "DELETE FROM explanations "
+        sql += "WHERE subtitle_id IN (SELECT id FROM subtitles WHERE meeting_id = %s)"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        sql = "DELETE FROM todos WHERE meeting_id = %s"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理3】TODO を1件ずつ追加する（テーブルの桁数に合わせて切る）
+        sql = ""
+        sql += "INSERT INTO todos (meeting_id, content, assignee, due, is_mine) "
+        sql += "VALUES (%s, %s, %s, %s, %s)"
+        print(sql + "　（" + str(len(result.todos)) + " 件）")
+        for i in range(len(result.todos)):
+            todo = result.todos[i]
+            cursor.execute(sql, (meeting_id, todo.content[:255], todo.assignee[:50], todo.due[:50], todo.is_mine))
+
+        # 【処理4】×の解説を1件ずつ追加する（i 番目の解説 → i 番目の×の行）
+        #         字幕ID は「会議ID＋行番号」から SELECT で探して入れる（INSERT … SELECT）
+        sql = ""
+        sql += "INSERT INTO explanations (subtitle_id, expression, meaning) "
+        sql += "SELECT id, %s, %s FROM subtitles WHERE meeting_id = %s AND row_no = %s"
+        print(sql + "　（" + str(len(result.unclear)) + " 件）")
+        for i in range(len(result.unclear)):
+            # AI の解説が×の数より多いときは、余りは使わない
+            if i >= len(unclear_row_nos):
+                break
+            item = result.unclear[i]
+            cursor.execute(sql, (item.expression[:255], item.meaning, meeting_id, unclear_row_nos[i]))
+
+        # 【処理5】文字起こしと決定事項（リストを改行でつないで、1つの文字にする）を保存して、状態を done にする
+        transcript = "\n".join(result.transcript)
+        decisions = "\n".join(result.decisions)
+        sql = ""
+        sql += "UPDATE meetings "
+        sql += "SET transcript = %s, decisions = %s, status = 'done' "
+        sql += "WHERE id = %s"
+        print(sql)
+        cursor.execute(sql, (transcript, decisions, meeting_id))
+
+        # 【処理6】正常終了ならコミット
+        conn.commit()
+
+    except Exception as error:
+        # 【処理7】エラーの場合は、ロールバックを行う
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理8】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# このファイルを直接実行したときだけ、接続テストをする
+#   （backend フォルダで：python -m app.database）
+if __name__ == "__main__":
+    check_connection()

@@ -1,0 +1,248 @@
+"""
+    ファイル名: main.py
+    作成日:     2026/10/02
+    作成者:     nguyen dinh thai
+    内容:       LingoAI バックエンドの入口（ここからサーバーが始まる）
+                ・GET  /api/health      サーバーが動いているか確認する
+                ・GET  /api/languages   対応している言語の一覧を返す
+                ・POST /api/live-token  ブラウザ用の一時トークンを発行する（再開ハンドルにも対応）
+                ・POST /api/meetings                 会議を開始する（会議IDを返す）
+                ・POST /api/meetings/{id}/subtitles  字幕をまとめて保存する
+                ・POST /api/meetings/{id}/end        会議を終了して、まとめ作りを始める（裏で動く）
+                ・POST /api/meetings/{id}/summary    まとめを作り直す（失敗したときなど）
+                ・POST /api/meetings/{id}/audio      会議の録音ファイルを受け取って保存する
+                ・/static/〜            テスト画面（HTML・JS）を表示する
+"""
+
+# ▼▼ ライブラリの読み込み ▼▼ ---------------------------
+# Python に最初から入っているもの
+from pathlib import Path
+
+# あとからインストールしたもの
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel
+
+# 自分で作ったもの
+from app.database import create_meeting, end_meeting, save_audio_path, save_subtitles, set_meeting_status
+from app.live_token import create_live_token
+from app.summary import make_summary
+# ▲▲ ライブラリの読み込み ▲▲ ---------------------------
+
+
+# ▼▼ 設定値 ▼▼ -----------------------------------------
+# 対応している言語の一覧（言語を増やすときは、ここに足すだけ）
+LANGUAGES = [
+    {"code": "ja", "name": "日本語"},
+    {"code": "vi", "name": "Tiếng Việt"},
+]
+
+# テスト画面（HTML・JS）が入っているフォルダ（backend/static）
+STATIC_DIR = Path(__file__).parent.parent / "static"
+
+# 会議の録音ファイルを置くフォルダ（backend/recordings。Git には入れない）
+RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
+# ▲▲ 設定値 ▲▲ -----------------------------------------
+
+
+# アプリ本体を作る（uvicorn はこの「app」という名前の変数を探して起動する）
+app = FastAPI(title="LingoAI API")
+
+
+# ==================================================
+# 共通：対応している言語コードか調べる
+#   戻り値: True＝対応している ／ False＝対応していない
+# ==================================================
+def is_supported_language(code):
+    for language in LANGUAGES:
+        if language["code"] == code:
+            return True
+    return False
+
+
+# ==================================================
+# GET /api/health
+# サーバーが動いているか確認するためのURL
+# ==================================================
+@app.get("/api/health")
+def health():
+    # dict（辞書）を return すると、FastAPI が自動で JSON に変えて返してくれる
+    return {"status": "ok"}
+
+
+# ==================================================
+# GET /api/languages
+# 対応している言語の一覧を返す
+# ==================================================
+@app.get("/api/languages")
+def get_languages():
+    return LANGUAGES
+
+
+# ==================================================
+# POST /api/live-token
+# ブラウザ用の一時トークンを発行する
+# ==================================================
+
+# POST で受け取る JSON の形を決める（例: {"target_language": "vi"}）
+# この形と違うデータが来たら、FastAPI が自動で 422 エラーを返してくれる
+class LiveTokenRequest(BaseModel):
+    target_language: str  # 訳す先の言語コード
+    handle: str | None = None  # 再開ハンドル（送らなくてもよい。送らないときは None になる）
+
+
+@app.post("/api/live-token")
+def live_token(body: LiveTokenRequest):
+    # 【処理1】対応していない言語なら 400 エラーを返す
+    if is_supported_language(body.target_language) is False:
+        raise HTTPException(status_code=400, detail="対応していない言語です")
+
+    # 【処理2】一時トークンを作って返す（再開ハンドルがあれば一緒に渡す）
+    token_data = create_live_token(body.target_language, body.handle)
+    return token_data
+
+# ==================================================
+# POST /api/meetings
+# 会議を開始する（会議表に1件登録して、会議IDを返す）
+# ==================================================
+
+# POST で受け取る JSON の形（例: {"title": "週次定例", "target_language": "vi", "my_name": "グエン"}）
+class MeetingStartRequest(BaseModel):
+    title: str                  # 会議名（空のときは「無題の会議」にする）
+    target_language: str        # 訳す先の言語コード
+    my_name: str | None = None  # 自分の名前（送らなくてもよい）
+
+
+@app.post("/api/meetings")
+def start_meeting(body: MeetingStartRequest):
+    # 【処理1】対応していない言語なら 400 エラーを返す
+    if is_supported_language(body.target_language) is False:
+        raise HTTPException(status_code=400, detail="対応していない言語です")
+
+    # 【処理2】会議名が空なら「無題の会議」にする（テーブルの桁数 100 文字までにそろえる）
+    title = body.title.strip()
+    if title == "":
+        title = "無題の会議"
+    title = title[:100]
+
+    # 【処理3】自分の名前：空なら None（NULL）にし、テーブルの桁数 50 文字までにそろえる
+    my_name = body.my_name
+    if my_name is not None:
+        my_name = my_name.strip()
+        if my_name == "":
+            my_name = None
+        else:
+            my_name = my_name[:50]
+
+    # 【処理4】会議表に登録して、会議IDを返す
+    meeting_id = create_meeting(title, body.target_language, my_name)
+    return {"meeting_id": meeting_id}
+
+
+# ==================================================
+# POST /api/meetings/{meeting_id}/subtitles
+# 字幕の行をまとめて保存する（会議中に30秒ごと・会議の終わりに呼ばれる）
+# ==================================================
+
+# 字幕1行分の形
+class SubtitleRow(BaseModel):
+    row_no: int             # 会議の中で何番目の行か
+    speaker: str            # self＝自分 ／ other＝相手
+    elapsed_sec: int        # 会議開始からの秒数
+    original_text: str      # 原文
+    translated_text: str    # 訳文（まだないときは空の文字）
+    is_important: bool      # ★（重要）
+    is_unclear: bool        # ×（わからない）
+
+
+# POST で受け取る JSON の形（例: {"rows": [ {字幕1行分}, {字幕1行分} ]}）
+class SubtitlesRequest(BaseModel):
+    rows: list[SubtitleRow]
+
+
+@app.post("/api/meetings/{meeting_id}/subtitles")
+def save_meeting_subtitles(meeting_id: int, body: SubtitlesRequest):
+    # 【処理1】字幕の行を保存して、保存した行の数を返す
+    count = save_subtitles(meeting_id, body.rows)
+    return {"saved": count}
+
+
+# ==================================================
+# POST /api/meetings/{meeting_id}/end
+# 会議を終了して、まとめ作りを始める
+#   ・まとめは1〜2分かかるので「裏の仕事（BackgroundTasks）」にする
+#     → 返事はすぐ返し、まとめは返事のあとで作る（状態：summarizing → done ／ error）
+# ==================================================
+@app.post("/api/meetings/{meeting_id}/end")
+def finish_meeting(meeting_id: int, background_tasks: BackgroundTasks):
+    # 【処理1】会議を終了にする（状態は summarizing＝まとめ中）
+    count = end_meeting(meeting_id)
+
+    # 【処理2】その会議IDがなければ 404 エラーを返す
+    if count == 0:
+        raise HTTPException(status_code=404, detail="会議が見つかりません")
+
+    # 【処理3】まとめ作りを、裏の仕事として予約する
+    background_tasks.add_task(make_summary, meeting_id)
+    return {"status": "summarizing"}
+
+
+# ==================================================
+# POST /api/meetings/{meeting_id}/summary
+# まとめを作り直す（AI が混んでいて失敗したとき・作り直したいとき）
+# ==================================================
+@app.post("/api/meetings/{meeting_id}/summary")
+def remake_summary(meeting_id: int, background_tasks: BackgroundTasks):
+    # 【処理1】状態を summarizing（まとめ中）にする
+    count = set_meeting_status(meeting_id, "summarizing")
+
+    # 【処理2】その会議IDがなければ 404 エラーを返す
+    if count == 0:
+        raise HTTPException(status_code=404, detail="会議が見つかりません")
+
+    # 【処理3】まとめ作りを、裏の仕事として予約する
+    background_tasks.add_task(make_summary, meeting_id)
+    return {"status": "summarizing"}
+
+
+# ==================================================
+# POST /api/meetings/{meeting_id}/audio
+# 会議の録音ファイル（WebM）を受け取って、recordings フォルダに保存する
+#   ・ファイルはそのまま（フォームではなく）送られてくる
+#   ・async：届いたデータを少しずつ書くため（大きなファイルでもメモリを使いすぎない）
+# ==================================================
+@app.post("/api/meetings/{meeting_id}/audio")
+async def upload_audio(meeting_id: int, request: Request):
+    # 【処理1】保存するフォルダがなければ作る
+    RECORDINGS_DIR.mkdir(exist_ok=True)
+
+    # 【処理2】ファイル名を決める（例: meeting_3.webm）
+    file_name = "meeting_" + str(meeting_id) + ".webm"
+    file_path = RECORDINGS_DIR / file_name
+
+    # 【処理3】届いたデータを、少しずつファイルに書く
+    size = 0
+    with open(file_path, "wb") as file:
+        async for chunk in request.stream():
+            file.write(chunk)
+            size = size + len(chunk)
+
+    # 【処理4】DB に録音ファイルの場所を記録する
+    audio_path = "recordings/" + file_name
+    count = save_audio_path(meeting_id, audio_path)
+
+    # 【処理5】その会議IDがなければ、ファイルを消して 404 エラーを返す
+    if count == 0:
+        file_path.unlink()
+        raise HTTPException(status_code=404, detail="会議が見つかりません")
+    return {"audio_path": audio_path, "size": size}
+
+
+
+
+# ==================================================
+# /static/〜
+# backend/static フォルダの中のファイルを
+# 「http://localhost:8000/static/ファイル名」で見られるようにする
+# ==================================================
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")

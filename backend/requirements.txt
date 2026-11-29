@@ -1,0 +1,7 @@
+# ===== LingoAI バックエンドで使うライブラリ =====
+# インストール: pip install -r requirements.txt
+fastapi              # Web API を作るフレームワーク
+uvicorn[standard]    # FastAPI を動かすサーバー
+google-genai         # Gemini API を使うための Google 公式ライブラリ
+python-dotenv        # .env ファイルから APIキーを読み込む
+mysql-connector-python   # MySQL に接続する（MySQL 公式のドライバ。Java の Connector/J と同じ会社）

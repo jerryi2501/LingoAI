@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<!--
+    ファイル名: meeting.html
+    作成日:     2026/10/05
+    作成者:     nguyen dinh thai
+    内容:       会議画面（リアルタイム字幕）。画面の形だけ。動きは js/meeting.js
+-->
+<html lang="ja">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LingoAI - リアルタイム字幕テスト</title>
+  <!-- bootstrap CSS 読み込み -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <style>
+    /* ★（重要）を付けた字幕：左に黄色の線 */
+    .row-important { border-left: 5px solid #ffc107; }
+        /* ベトナム語の文字（ế・ầ など）がくずれないように、ベトナム語に対応したフォントを先に使う（日本語は Yu Gothic UI） */
+    body { font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif; }
+  </style>
+</head>
+
+<body>
+  <div class="container py-4">
+
+    <!-- ▼▼ヘッダー▼▼--------------------------------- -->
+    <header class="bg-info text-light p-3 mb-4 rounded">
+      <h1 class="h4 m-0">LingoAI リアルタイム字幕テスト</h1>
+    </header>
+    <!-- ▲▲ヘッダー▲▲--------------------------------- -->
+
+    <!-- ▼▼メイン▼▼----------------------------------- -->
+    <main>
+
+      <!-- 言語の選択 -->
+      <div class="mb-3">
+        <label for="lang" class="form-label">訳す言語</label>
+        <select id="lang" class="form-select w-auto">
+          <option value="vi">Tiếng Việt</option>
+          <option value="ja">日本語</option>
+        </select>
+      </div>
+      
+      <!-- 会議名（保存するときの名前） -->
+      <div class="mb-3">
+        <label for="meetingTitle" class="form-label">会議名</label>
+        <input id="meetingTitle" type="text" class="form-control w-auto" maxlength="100" placeholder="例：週次定例">
+      </div>
+
+      
+      <!-- 自分の名前（相手の字幕に出てきたら知らせる） -->
+      <div class="mb-3">
+        <label for="myName" class="form-label">自分の名前（呼ばれたら知らせる。カタカナ・ローマ字など、書き方を「、」で区切って入れる）</label>
+        <input id="myName" type="text" class="form-control w-auto" placeholder="例：グエン、Nguyễn">
+      </div>
+
+      <!-- 操作ボタン -->
+      <div class="mb-3">
+        <button id="startBtn" class="btn btn-primary">会議を開始</button>
+        <button id="endBtn" class="btn btn-secondary" disabled>会議を終了</button>
+        <button id="selfBtn" class="btn btn-outline-danger ms-3" disabled>自分</button>
+        <span id="recBadge" class="badge bg-danger ms-2 d-none">● 録音中</span>
+        <span id="meetingRecBadge" class="badge bg-dark ms-2 d-none">● 会議を録音中</span>
+        <div class="form-text">「会議を開始」→ 会議のタブを選び、「タブの音声も共有する」をオンにする。話すときだけ「自分」を押す。</div>
+        <div class="form-text">会議は録音され、まとめを作るために使います。参加者の同意を得てから使ってください。</div>
+      </div>
+
+      <!-- 音量バー -->
+      <div class="mb-3">
+        <div>音量</div>
+        <div class="progress" style="width: 300px;">
+          <div id="meterBar" class="progress-bar bg-success" style="width: 0%;"></div>
+        </div>
+        <div>取り出した音：<span id="chunkCount">0</span> 個（100ミリ秒ずつ）</div>
+      </div>
+
+      <!-- ログ表示欄 -->
+      <h2 class="h6">ログ <span id="saveStatus" class="text-muted small ms-2"></span></h2>
+      <pre id="log" class="bg-light border rounded p-3" style="min-height: 120px;"></pre>
+      <!-- 字幕の表示欄（原文：灰色、訳文：太字） -->
+      <h2 class="h6">字幕</h2>
+      <div id="subtitleArea" class="border rounded p-3 mb-3" style="height: 300px; overflow-y: auto;"></div>
+      
+      <!-- ★×：重要な字幕・わからなかった字幕 -->
+      <div class="mb-2">
+        <button id="importantBtn" class="btn btn-warning" disabled>★ 今の重要</button>
+        <button id="unknownBtn" class="btn btn-danger ms-2" disabled>× 今のわからない</button>
+        <span class="ms-3">★重要：<span id="importantCount">0</span> 件　×わからない：<span id="xCount">0</span> 件</span>
+      </div>
+      <!-- ★・×を付けた字幕の一覧（押すと、その字幕の場所へ移動する） -->
+      <div id="markList" class="list-group mb-3"></div>
+    </main>
+    <!-- ▲▲メイン▲▲----------------------------------- -->
+
+  </div>
+
+  <!-- 画面の動き（JavaScript）の読み込み -->
+  <script type="module" src="/static/js/meeting.js"></script>
+</body>
+
+</html>
