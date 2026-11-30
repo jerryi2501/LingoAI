@@ -6,9 +6,10 @@
                 ① 画面を開いたとき：URL に id があればまとめ、なければ会議の一覧を表示する
                 ② サーバーとのやりとり（会議の一覧・まとめを読む、まとめを作り直してもらう）
                 ③ 会議の一覧を表示する
-                ④ まとめを表示する（決定事項・TODO・★の発言・×の解説・文字起こし）
-                   AI がまとめを作っている間は、10秒ごとに読み直す（できたら自動で表示される）
-                ⑤「もう一度まとめる」ボタン
+                ④ まとめを読む（AI がまとめを作っている間は、10秒ごとに読み直す）
+                ⑤ まとめマップを作る：中心（会議）→ 枝 → 項目 → くわしい説明 → 前後の会話
+                   「わからないを、そのままにしない」ために、押したところだけ開く（一度に全部見せない）
+                ⑥ 操作（すべて開く・すべて閉じる・訳の表示・もう一度まとめる）
     注意:       サーバーから来た文字は、すべて textContent で表示する（innerHTML は使わない）
                 → 字幕に「<script>」のような文字が入っていても、プログラムとして動かないようにするため
 */
@@ -19,33 +20,33 @@ const messageBox = doc.querySelector("#message");
 const listSection = doc.querySelector("#listSection");
 const meetingList = doc.querySelector("#meetingList");
 const detailSection = doc.querySelector("#detailSection");
-const meetingTitleText = doc.querySelector("#meetingTitle");
-const meetingInfoText = doc.querySelector("#meetingInfo");
-const statusBadge = doc.querySelector("#statusBadge");
 const waitingBox = doc.querySelector("#waitingBox");
 const doneBox = doc.querySelector("#doneBox");
 const errorBox = doc.querySelector("#errorBox");
 const noSummaryBox = doc.querySelector("#noSummaryBox");
 const liveBox = doc.querySelector("#liveBox");
-const decisionList = doc.querySelector("#decisionList");
-const todoList = doc.querySelector("#todoList");
-const starCountText = doc.querySelector("#starCount");
-const starList = doc.querySelector("#starList");
-const unclearCountText = doc.querySelector("#unclearCount");
-const unclearList = doc.querySelector("#unclearList");
-const transcriptText = doc.querySelector("#transcriptText");
+const openAllButton = doc.querySelector("#openAllBtn");
+const closeAllButton = doc.querySelector("#closeAllBtn");
+const viSwitch = doc.querySelector("#viSwitch");
 const remakeButton = doc.querySelector("#remakeBtn");
+const mapArea = doc.querySelector("#mapArea");
 // ▲▲ 画面の部品を取得 ▲▲ -------------------------------
 
 // ▼▼ 設定値 ▼▼ -----------------------------------------
 const POLL_INTERVAL_MS = 10000;  // AI がまとめを作っている間、読み直す間隔（ミリ秒）＝10秒
 const BILINGUAL_MARK = "／";     // 決定事項・TODO の「日本語 ／ ベトナム語」の区切り
+const LABEL_CHARS = 24;          // 項目のノードに出す文字数（長い文は「…」で切る）
+const FIRST_ITEMS = 5;           // 1つの枝で最初に見せる項目の数（残りは「あと N 件」で開く）
+const CONTEXT_SEC = 30;          // 「前後の会話」：その発言の前後、何秒分の文字起こしを見せるか
 // ▲▲ 設定値 ▲▲ -----------------------------------------
 
 // ▼▼ 変数 ▼▼ -------------------------------------------
-let meetingId = null;     // 表示している会議ID（URL の ?id= から読む）
-let pollTimer = null;     // 10秒後に読み直すタイマー
-let lastStatus = null;    // 前に読んだときの状態（「まとめ中 → 完成」に変わったことを知るため）
+let meetingId = null;        // 表示している会議ID（URL の ?id= から読む）
+let pollTimer = null;        // 10秒後に読み直すタイマー
+let lastStatus = null;       // 前に読んだときの状態（「まとめ中 → 完成」に変わったことを知るため）
+const openKeys = new Set();  // 開いている部分の名前の一覧（読み直して地図を作り直しても、開いたままにするため）
+let toggles = [];            // 開く・閉じるができる部分の一覧（「すべて開く」「すべて閉じる」で使う）
+let transcriptLines = [];    // 文字起こしを1行ずつに分けたもの（例：{ sec: 12, text: "[00:12] 話者A: …" }）
 // ▲▲ 変数 ▲▲ -------------------------------------------
 
 
@@ -124,6 +125,14 @@ function splitBilingual(text) {
     };
 }
 
+// 長い文を、決めた文字数で切って「…」を付ける
+function shorten(text, maxChars) {
+    if (text.length <= maxChars) {
+        return text;
+    }
+    return text.substring(0, maxChars) + "…";
+}
+
 // 画面の部品を1つ作る（タグ名・class・中の文字）
 //   文字は textContent で入れる（HTML として動かないので安全）
 function makeElement(tag, className, text) {
@@ -135,11 +144,6 @@ function makeElement(tag, className, text) {
         element.textContent = text;
     }
     return element;
-}
-
-// 空のときのメッセージ（灰色の小さい文字）を作る
-function makeEmptyText(tag, text) {
-    return makeElement(tag, "text-muted small p-2", text);
 }
 
 // エラーなどのメッセージを表示する／消す
@@ -200,7 +204,7 @@ async function showMeetingList() {
         // 【処理2】会議がなければ、メッセージだけ出す
         if (meetings.length === 0) {
             const tr = makeElement("tr", "", null);
-            const td = makeEmptyText("td", "会議がまだありません。会議画面で会議を開始してください。");
+            const td = makeElement("td", "text-muted small p-2", "会議がまだありません。会議画面で会議を開始してください。");
             td.colSpan = 5;
             tr.appendChild(td);
             meetingList.appendChild(tr);
@@ -236,10 +240,10 @@ async function showMeetingList() {
 
 
 // ==================================================
-// ④ まとめを表示する
+// ④ まとめを読む
 // ==================================================
 
-// サーバーからまとめを読んで、画面に表示する（まとめ作成中なら、10秒後にもう一度呼ばれる）
+// サーバーからまとめを読んで、まとめマップを作る（まとめ作成中なら、10秒後にもう一度呼ばれる）
 async function loadMeeting() {
     // 【処理1】前に予約した読み直しがあれば、取り消す（二重に動かないように）
     if (pollTimer !== null) {
@@ -252,18 +256,14 @@ async function loadMeeting() {
         const data = await getMeetingSummary(meetingId);
         hideMessage();
         detailSection.classList.remove("d-none");
+        doc.title = "LingoAI - " + data.meeting.title;
 
         // 【処理3】まとめがあるか（文字起こしがあれば、AI のまとめができている）
         const hasSummary = data.transcript !== null;
 
-        // 【処理4】それぞれの部分を表示する
-        showMeetingInfo(data.meeting);
+        // 【処理4】お知らせとボタンの状態、まとめマップを表示する
         showStatus(data.meeting.status, hasSummary);
-        showDecisions(data.decisions, hasSummary);
-        showTodos(data.todos, hasSummary);
-        showStarred(data.starred);
-        showUnclear(data.unclear, hasSummary);
-        showTranscript(data.transcript);
+        showMap(data, hasSummary);
 
         // 【処理5】AI がまとめを作っている間は、10秒後にもう一度読む
         if (data.meeting.status === "summarizing") {
@@ -272,27 +272,6 @@ async function loadMeeting() {
     } catch (error) {
         showMessage("まとめを読めませんでした" + error.message);
     }
-}
-
-// 会議の情報（会議名・日時・長さ・録音の有無・状態）
-function showMeetingInfo(meeting) {
-    meetingTitleText.textContent = meeting.title;
-    doc.title = "LingoAI - " + meeting.title;
-
-    // 例：「2026/11/29 00:01 ／ 01:45 ／ 録音あり」
-    let info = formatDateTime(meeting.started_at);
-    if (meeting.duration_sec !== null) {
-        info = info + " ／ " + formatTime(meeting.duration_sec);
-    }
-    if (meeting.has_audio === true) {
-        info = info + " ／ 録音あり";
-    } else {
-        info = info + " ／ 録音なし（字幕から作成）";
-    }
-    meetingInfoText.textContent = info;
-
-    statusBadge.className = "badge ms-2 " + statusColor(meeting.status);
-    statusBadge.textContent = statusLabel(meeting.status);
 }
 
 // まとめの状態のお知らせ（まとめ中・完成・エラー・まだない・会議中）と、ボタンの状態
@@ -326,147 +305,266 @@ function showStatus(status, hasSummary) {
     }
 }
 
-// 決定事項（★で始まるものは、左に黄色の線）
-function showDecisions(decisions, hasSummary) {
-    decisionList.innerHTML = "";
 
-    // 【処理1】なければメッセージだけ
-    if (decisions.length === 0) {
-        let message = "AI のまとめができると表示されます";
-        if (hasSummary === true) {
-            message = "決定事項はありません";
-        }
-        decisionList.appendChild(makeElement("li", "list-group-item text-muted small", message));
-        return;
+// ==================================================
+// ⑤ まとめマップを作る
+// ==================================================
+
+// まとめマップ全体を作り直す（中心の会議と、5本の枝）
+function showMap(data, hasSummary) {
+    // 【処理1】前の地図を消す（開いていた場所は openKeys に覚えてあるので、作り直しても開いたまま）
+    mapArea.innerHTML = "";
+    toggles = [];
+    transcriptLines = parseTranscript(data.transcript);
+
+    // 【処理2】まだ AI のまとめがない枝に出す言葉
+    let waitText = "なし";
+    if (hasSummary === false) {
+        waitText = "AI のまとめ待ち";
     }
 
-    // 【処理2】1件ずつ「日本語（太字）＋ベトナム語（灰色）」で表示する
-    for (let i = 0; i < decisions.length; i++) {
-        const text = splitBilingual(decisions[i]);
-        const li = makeElement("li", "list-group-item", null);
-        if (text.ja.startsWith("★") === true) {
-            li.classList.add("row-important");
-        }
-        li.appendChild(makeElement("div", "fw-bold", text.ja));
-        li.appendChild(makeElement("div", "text-muted", text.vi));
-        decisionList.appendChild(li);
+    // 【処理3】中心（会議）と、枝を入れるリストを作る
+    const map = makeElement("div", "map", null);
+    map.appendChild(makeRoot(data.meeting));
+    const branchList = makeElement("ul", "map-list", null);
+    map.appendChild(branchList);
+
+    // 【処理4】枝1：決定事項
+    const decisionBranch = makeBranch(branchList, "decision", "決定事項", "branch-decision", data.decisions.length, waitText);
+    for (let i = 0; i < data.decisions.length; i++) {
+        const text = splitBilingual(data.decisions[i]);
+        const leaf = makeLeaf(decisionBranch, "decision", i, "branch-decision");
+        leaf.button.appendChild(makeElement("span", "", shorten(text.ja, LABEL_CHARS)));
+        leaf.detail.appendChild(makeElement("div", "fw-bold", text.ja));
+        leaf.detail.appendChild(makeElement("div", "vi text-muted mt-1", text.vi));
     }
+    addMoreButton(decisionBranch, "decision");
+
+    // 【処理5】枝2：TODO（自分の TODO を先に、黄色で）
+    let mineCount = 0;
+    for (let i = 0; i < data.todos.length; i++) {
+        if (data.todos[i].is_mine === true) {
+            mineCount = mineCount + 1;
+        }
+    }
+    let todoTitle = "TODO";
+    if (mineCount > 0) {
+        todoTitle = "TODO（自分 " + mineCount + "）";
+    }
+    const todoBranch = makeBranch(branchList, "todo", todoTitle, "branch-todo", data.todos.length, waitText);
+    addTodoLeaves(todoBranch, data.todos, true);     // 自分の TODO
+    addTodoLeaves(todoBranch, data.todos, false);    // ほかの人の TODO
+    addMoreButton(todoBranch, "todo");
+
+    // 【処理6】枝3：★を付けた発言（字幕から。AI のまとめを待たずに見られる）
+    const starBranch = makeBranch(branchList, "star", "★ 重要な発言", "branch-star", data.starred.length, "なし");
+    for (let i = 0; i < data.starred.length; i++) {
+        const row = data.starred[i];
+        const leaf = makeLeaf(starBranch, "star", i, "branch-star");
+        leaf.button.appendChild(makeElement("span", "map-time", formatTime(row.elapsed_sec)));
+        leaf.button.appendChild(makeElement("span", "", shorten(row.original_text, LABEL_CHARS)));
+        leaf.detail.appendChild(makeSpeakerLine(row.elapsed_sec, row.speaker));
+        leaf.detail.appendChild(makeElement("div", "", row.original_text));
+        leaf.detail.appendChild(makeElement("div", "vi fw-bold mt-1", row.translated_text));
+        addContext(leaf.detail, row.elapsed_sec, "star:" + i);
+    }
+    addMoreButton(starBranch, "star");
+
+    // 【処理7】枝4：×を付けた発言（単語カード：むずかしい言葉・意味・やさしい日本語）
+    const unclearBranch = makeBranch(branchList, "unclear", "× わからなかった所", "branch-unclear", data.unclear.length, "なし");
+    for (let i = 0; i < data.unclear.length; i++) {
+        const row = data.unclear[i];
+        const leaf = makeLeaf(unclearBranch, "unclear", i, "branch-unclear");
+        leaf.button.appendChild(makeElement("span", "map-time", formatTime(row.elapsed_sec)));
+        if (row.expression !== null) {
+            leaf.button.appendChild(makeElement("span", "", "「" + row.expression + "」"));
+        } else {
+            leaf.button.appendChild(makeElement("span", "", shorten(row.original_text, LABEL_CHARS)));
+        }
+        fillUnclearDetail(leaf.detail, row, hasSummary);
+        addContext(leaf.detail, row.elapsed_sec, "unclear:" + i);
+    }
+    addMoreButton(unclearBranch, "unclear");
+
+    // 【処理8】枝5：文字起こし（全文。長いので、押したときだけ）
+    let lineCount = 0;
+    if (data.transcript !== null) {
+        lineCount = transcriptLines.length;
+    }
+    const textBranch = makeBranch(branchList, "text", "文字起こし", "branch-text", lineCount, waitText);
+    if (lineCount > 0) {
+        const leaf = makeLeaf(textBranch, "text", 0, "branch-text");
+        leaf.button.appendChild(makeElement("span", "", "全文を読む（" + lineCount + " 行）"));
+        leaf.detail.appendChild(makeElement("div", "keep-lines transcript-box small", data.transcript));
+    }
+
+    mapArea.appendChild(map);
 }
 
-// TODO の表（自分の TODO は黄色にして「自分」のバッジを付ける）
-function showTodos(todos, hasSummary) {
-    todoList.innerHTML = "";
+// 中心のノード（会議名・日時・長さ・録音・状態）
+function makeRoot(meeting) {
+    const root = makeElement("div", "map-root", null);
+    root.appendChild(makeElement("div", "fw-bold", meeting.title));
+    root.appendChild(makeElement("div", "small", formatDateTime(meeting.started_at)));
 
-    // 【処理1】なければメッセージだけ
-    if (todos.length === 0) {
-        const tr = makeElement("tr", "", null);
-        let td = null;
-        if (hasSummary === true) {
-            td = makeEmptyText("td", "TODO はありません");
-        } else {
-            td = makeEmptyText("td", "AI のまとめができると表示されます");
-        }
-        td.colSpan = 3;
-        tr.appendChild(td);
-        todoList.appendChild(tr);
-        return;
+    let info = "";
+    if (meeting.duration_sec !== null) {
+        info = formatTime(meeting.duration_sec) + " ／ ";
+    }
+    if (meeting.has_audio === true) {
+        info = info + "録音あり";
+    } else {
+        info = info + "録音なし";
+    }
+    root.appendChild(makeElement("div", "small", info));
+    root.appendChild(makeElement("span", "badge mt-1 " + statusColor(meeting.status), statusLabel(meeting.status)));
+    return root;
+}
+
+// 枝を1本作る（枝のノード＋項目を入れるリスト）
+//   戻り値: 項目を入れるリスト（ul）。項目がないときは null
+function makeBranch(branchList, key, title, colorClass, count, emptyText) {
+    // 【処理1】枝の li とノード（ボタン）
+    const li = makeElement("li", "", null);
+    const button = makeElement("button", "map-node map-branch " + colorClass, title + " ");
+    button.type = "button";
+    li.appendChild(button);
+    branchList.appendChild(li);
+
+    // 【処理2】項目がなければ、押せないノードにして終わり
+    if (count === 0) {
+        button.appendChild(makeElement("span", "badge bg-light text-muted border", emptyText));
+        button.disabled = true;
+        return null;
     }
 
-    // 【処理2】1件ずつ表の行を作る
+    // 【処理3】件数のバッジと、項目を入れるリスト（押すと開く）
+    button.appendChild(makeElement("span", "badge bg-secondary", String(count)));
+    const itemList = makeElement("ul", "map-list", null);
+    li.appendChild(itemList);
+    setupToggle(button, itemList, "branch:" + key, "branch");
+    return itemList;
+}
+
+// 項目を1つ作る（短い文字のノード＋押すと出る、くわしい説明）
+//   戻り値: { button: ノード, detail: くわしい説明の入れ物 }
+function makeLeaf(itemList, key, index, colorClass) {
+    // 【処理1】項目の li（最初の FIRST_ITEMS 件だけ見せ、残りは「あと N 件」まで、かくしておく）
+    //         何番目に並ぶかは、リストにもう入っている項目の数で決める（TODO は自分の分を先に並べるため）
+    const position = itemList.children.length;
+    const li = makeElement("li", "", null);
+    if (position >= FIRST_ITEMS && openKeys.has("more:" + key) === false) {
+        li.classList.add("d-none", "map-more-hidden");
+    }
+
+    // 【処理2】ノード（ボタン）と、くわしい説明（はじめは閉じている）
+    const leaf = makeElement("div", "map-leaf", null);
+    const button = makeElement("button", "map-node map-item " + colorClass, null);
+    button.type = "button";
+    const detail = makeElement("div", "map-detail", null);
+    leaf.appendChild(button);
+    leaf.appendChild(detail);
+    li.appendChild(leaf);
+    itemList.appendChild(li);
+
+    // 【処理3】押すと、くわしい説明が開く・閉じる
+    setupToggle(button, detail, "item:" + key + ":" + index, "item");
+    return { button: button, detail: detail };
+}
+
+// TODO の項目を作る（mine = true なら自分の TODO だけ、false ならほかの人の TODO だけ）
+function addTodoLeaves(itemList, todos, mine) {
+    if (itemList === null) {
+        return;
+    }
     for (let i = 0; i < todos.length; i++) {
         const todo = todos[i];
+        if (todo.is_mine !== mine) {
+            continue;
+        }
         const text = splitBilingual(todo.content);
-        const tr = makeElement("tr", "", null);
-        if (todo.is_mine === true) {
-            tr.className = "table-warning";
-        }
+        const leaf = makeLeaf(itemList, "todo", i, "branch-todo");
 
-        // やること（日本語＋ベトナム語）
-        const contentTd = makeElement("td", "", null);
-        contentTd.appendChild(makeElement("div", "fw-bold", text.ja));
-        contentTd.appendChild(makeElement("div", "text-muted small", text.vi));
-        tr.appendChild(contentTd);
-
-        // 担当（自分なら「自分」のバッジ）。わからなければ「—」
-        const assigneeTd = makeElement("td", "", null);
-        if (todo.is_mine === true) {
-            assigneeTd.appendChild(makeElement("span", "badge bg-primary me-1", "自分"));
+        // ノード：自分なら「自分」のバッジと黄色
+        if (mine === true) {
+            leaf.button.classList.add("mine");
+            leaf.button.appendChild(makeElement("span", "badge bg-primary me-1", "自分"));
         }
-        let assignee = todo.assignee;
-        if (assignee === null || assignee === "") {
-            assignee = "—";
-        }
-        assigneeTd.appendChild(makeElement("span", "", assignee));
-        tr.appendChild(assigneeTd);
+        leaf.button.appendChild(makeElement("span", "", shorten(text.ja, LABEL_CHARS)));
 
-        // 期限（話された言い方のまま）。なければ「—」
-        let due = todo.due;
-        if (due === null || due === "") {
-            due = "—";
-        }
-        tr.appendChild(makeElement("td", "", due));
-
-        todoList.appendChild(tr);
+        // くわしい説明：やること（日本語・ベトナム語）、担当、期限
+        leaf.detail.appendChild(makeElement("div", "fw-bold", text.ja));
+        leaf.detail.appendChild(makeElement("div", "vi text-muted mt-1", text.vi));
+        leaf.detail.appendChild(makeElement("div", "small mt-2", "担当：" + valueOrDash(todo.assignee) + "　期限：" + valueOrDash(todo.due)));
     }
 }
 
-// ★を付けた発言（時刻・自分／相手・原文・訳文）
-function showStarred(starred) {
-    starList.innerHTML = "";
-    starCountText.textContent = starred.length + " 件";
+// 空・null なら「—」にする
+function valueOrDash(value) {
+    if (value === null || value === "") {
+        return "—";
+    }
+    return value;
+}
 
-    if (starred.length === 0) {
-        starList.appendChild(makeEmptyText("div", "★を付けた発言はありません"));
+// 項目が FIRST_ITEMS 件より多い枝に「＋ あと N 件」のノードを付ける
+function addMoreButton(itemList, key) {
+    if (itemList === null) {
+        return;
+    }
+    // 【処理1】かくしている項目を数える
+    const hiddenItems = itemList.querySelectorAll(".map-more-hidden");
+    if (hiddenItems.length === 0) {
         return;
     }
 
-    for (let i = 0; i < starred.length; i++) {
-        const row = starred[i];
-        const item = makeElement("div", "list-group-item row-important", null);
-        item.appendChild(makeSpeakerLine(row.elapsed_sec, row.speaker));
-        item.appendChild(makeElement("div", "text-muted", row.original_text));
-        item.appendChild(makeElement("div", "fw-bold", row.translated_text));
-        starList.appendChild(item);
+    // 【処理2】押すと、かくしていた項目を全部見せて、このノードは消す
+    const li = makeElement("li", "", null);
+    const button = makeElement("button", "map-node text-primary", "＋ あと " + hiddenItems.length + " 件");
+    button.type = "button";
+    button.onclick = function () {
+        for (let i = 0; i < hiddenItems.length; i++) {
+            hiddenItems[i].classList.remove("d-none", "map-more-hidden");
+        }
+        openKeys.add("more:" + key);
+        li.remove();
+    };
+    li.appendChild(button);
+    itemList.appendChild(li);
+}
+
+// ×の項目の、くわしい説明（字幕＋単語カード）
+function fillUnclearDetail(detail, row, hasSummary) {
+    // 【処理1】字幕（むずかしい言葉に色を付ける）と訳
+    detail.appendChild(makeSpeakerLine(row.elapsed_sec, "other"));
+    detail.appendChild(makeHighlightedText(row.original_text, row.expression));
+    detail.appendChild(makeElement("div", "vi fw-bold mt-1", row.translated_text));
+
+    // 【処理2】単語カード（まだ解説がなければ、そのことを書く）
+    if (row.expression !== null) {
+        const card = makeElement("div", "word-card", null);
+        card.appendChild(makeElement("div", "word", row.expression));
+        card.appendChild(makeElement("div", "keep-lines", row.meaning));
+        detail.appendChild(card);
+    } else if (hasSummary === true) {
+        detail.appendChild(makeElement("div", "text-muted small mt-2", "この発言の解説はありません"));
+    } else {
+        detail.appendChild(makeElement("div", "text-muted small mt-2", "解説は、AI のまとめができると表示されます"));
     }
 }
 
-// ×を付けた発言と、AI の解説
-function showUnclear(unclear, hasSummary) {
-    unclearList.innerHTML = "";
-    unclearCountText.textContent = unclear.length + " 件";
-
-    if (unclear.length === 0) {
-        unclearList.appendChild(makeEmptyText("div", "×を付けた発言はありません"));
-        return;
+// 文の中の、ある言葉に色を付ける（<mark>）。言葉が見つからなければ、そのまま表示する
+function makeHighlightedText(text, word) {
+    const div = makeElement("div", "", null);
+    if (word === null || word === "" || text.indexOf(word) === -1) {
+        div.textContent = text;
+        return div;
     }
-
-    for (let i = 0; i < unclear.length; i++) {
-        const row = unclear[i];
-
-        // 【処理1】カードの外側と、字幕（時刻・原文・訳文）
-        const card = makeElement("div", "card border-danger mb-2", null);
-        const body = makeElement("div", "card-body", null);
-        body.appendChild(makeSpeakerLine(row.elapsed_sec, "other"));
-        body.appendChild(makeElement("div", "text-muted", row.original_text));
-        body.appendChild(makeElement("div", "fw-bold", row.translated_text));
-
-        // 【処理2】AI の解説（まだなければ、そのことを書く）
-        if (row.expression !== null) {
-            // 「やさしい日本語」の説明は、読みやすいように次の行にする
-            const meaning = row.meaning.replace(" やさしい日本語", "\nやさしい日本語");
-            const box = makeElement("div", "bg-danger-subtle rounded p-2 mt-2", null);
-            box.appendChild(makeElement("div", "fw-bold", "「" + row.expression + "」"));
-            box.appendChild(makeElement("div", "keep-lines", meaning));
-            body.appendChild(box);
-        } else if (hasSummary === true) {
-            body.appendChild(makeElement("div", "text-muted small mt-2", "この発言の解説はありません"));
-        } else {
-            body.appendChild(makeElement("div", "text-muted small mt-2", "解説は、AI のまとめができると表示されます"));
-        }
-
-        card.appendChild(body);
-        unclearList.appendChild(card);
-    }
+    const index = text.indexOf(word);
+    div.appendChild(doc.createTextNode(text.substring(0, index)));
+    div.appendChild(makeElement("mark", "", word));
+    div.appendChild(doc.createTextNode(text.substring(index + word.length)));
+    return div;
 }
 
 // 「00:12  相手」の行（時刻と、自分／相手のバッジ）
@@ -481,19 +579,141 @@ function makeSpeakerLine(elapsedSec, speaker) {
     return line;
 }
 
-// 文字起こし
-function showTranscript(transcript) {
-    if (transcript === null) {
-        transcriptText.textContent = "AI のまとめができると表示されます";
-    } else {
-        transcriptText.textContent = transcript;
+// 「前後の会話を見る」ボタンと、その中身（文字起こしの、前後 CONTEXT_SEC 秒）
+function addContext(detail, elapsedSec, key) {
+    // 【処理1】ボタンと、はじめは閉じている入れ物
+    const button = makeElement("button", "btn btn-link btn-sm p-0 mt-2", "▸ 前後の会話を見る（文字起こし）");
+    button.type = "button";
+    const box = makeElement("div", "context-box", null);
+    detail.appendChild(button);
+    detail.appendChild(box);
+
+    // 【処理2】文字起こしがなければ、そのことを書く
+    if (transcriptLines.length === 0) {
+        box.appendChild(makeElement("div", "text-muted", "文字起こしは、AI のまとめができると表示されます"));
+        setupToggle(button, box, "context:" + key, "context");
+        return;
     }
+
+    // 【処理3】いちばん時刻が近い行をさがす（その行は黄色にする）
+    let nearIndex = 0;
+    for (let i = 0; i < transcriptLines.length; i++) {
+        if (Math.abs(transcriptLines[i].sec - elapsedSec) < Math.abs(transcriptLines[nearIndex].sec - elapsedSec)) {
+            nearIndex = i;
+        }
+    }
+
+    // 【処理4】前後 CONTEXT_SEC 秒の行を並べる
+    for (let i = 0; i < transcriptLines.length; i++) {
+        if (Math.abs(transcriptLines[i].sec - elapsedSec) <= CONTEXT_SEC) {
+            let className = "";
+            if (i === nearIndex) {
+                className = "near";
+            }
+            box.appendChild(makeElement("div", className, transcriptLines[i].text));
+        }
+    }
+    box.appendChild(makeElement("div", "text-muted small mt-1", "※時刻は目安です（字幕と録音で数秒ずれることがあります）"));
+    setupToggle(button, box, "context:" + key, "context");
+}
+
+// 文字起こしを1行ずつに分け、行の先頭の [分:秒] を秒にする
+//   例："[01:05] 話者A: こんにちは" → { sec: 65, text: "[01:05] 話者A: こんにちは" }
+function parseTranscript(transcript) {
+    const lines = [];
+    if (transcript === null) {
+        return lines;
+    }
+    const rawLines = transcript.split("\n");
+    let sec = 0;
+    for (let i = 0; i < rawLines.length; i++) {
+        const text = rawLines[i].trim();
+        if (text === "") {
+            continue;
+        }
+        // 先頭が [分:秒] なら秒にする（なければ、前の行と同じ時刻とみなす）
+        const end = text.indexOf("]");
+        if (text.startsWith("[") === true && end !== -1) {
+            const parts = text.substring(1, end).split(":");
+            if (parts.length === 2) {
+                sec = Number(parts[0]) * 60 + Number(parts[1]);
+            }
+        }
+        lines.push({ sec: sec, text: text });
+    }
+    return lines;
+}
+
+// 押すと開く・閉じる、を設定する（開いている場所は openKeys に覚えておく）
+//   kind: "branch"（枝）・"item"（項目）・"context"（前後の会話）
+function setupToggle(button, target, key, kind) {
+    const toggle = { button: button, target: target, key: key, kind: kind };
+    toggles.push(toggle);
+
+    // 【処理1】前に開いていた場所なら開いたまま、そうでなければ閉じておく
+    if (openKeys.has(key) === true) {
+        openToggle(toggle);
+    } else {
+        closeToggle(toggle);
+    }
+
+    // 【処理2】押すたびに、開く・閉じるを切り替える
+    button.onclick = function () {
+        if (target.classList.contains("d-none") === true) {
+            openToggle(toggle);
+        } else {
+            closeToggle(toggle);
+        }
+    };
+}
+
+// 開く
+function openToggle(toggle) {
+    toggle.target.classList.remove("d-none");
+    toggle.button.classList.add("is-open");
+    toggle.button.setAttribute("aria-expanded", "true");
+    openKeys.add(toggle.key);
+}
+
+// 閉じる
+function closeToggle(toggle) {
+    toggle.target.classList.add("d-none");
+    toggle.button.classList.remove("is-open");
+    toggle.button.setAttribute("aria-expanded", "false");
+    openKeys.delete(toggle.key);
 }
 
 
 // ==================================================
-// ⑤「もう一度まとめる」ボタン
+// ⑥ 操作
 // ==================================================
+
+// 「すべて開く」：枝と項目を全部開く（前後の会話は長くなるので、開かない）
+openAllButton.onclick = function () {
+    for (let i = 0; i < toggles.length; i++) {
+        if (toggles[i].kind !== "context") {
+            openToggle(toggles[i]);
+        }
+    }
+};
+
+// 「すべて閉じる」
+closeAllButton.onclick = function () {
+    for (let i = 0; i < toggles.length; i++) {
+        closeToggle(toggles[i]);
+    }
+};
+
+// 「訳（ベトナム語）を表示」のオン・オフ（オフのときは、class "vi" の部分をかくす）
+viSwitch.onchange = function () {
+    if (viSwitch.checked === true) {
+        mapArea.classList.remove("hide-vi");
+    } else {
+        mapArea.classList.add("hide-vi");
+    }
+};
+
+// 「もう一度まとめる」
 remakeButton.onclick = async function () {
     // 【処理1】今のまとめが置きかわるので、確認する
     const ok = confirm("AI にまとめを作り直してもらいますか？\n（今のまとめは、新しいまとめに置きかわります）");

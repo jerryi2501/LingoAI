@@ -3,9 +3,9 @@
     ファイル名: minutes.html
     作成日:     2026/11/30
     作成者:     nguyen dinh thai
-    内容:       会議のまとめ画面（決定事項・TODO・★の発言・×の解説・文字起こし）と会議の一覧。
-                画面の形だけ。動きは js/minutes.js
-                ・minutes.html?id=13 … 会議ID 13 のまとめを表示する
+    内容:       会議のまとめ画面（まとめマップ）と会議の一覧。画面の形だけ。動きは js/minutes.js
+                ・minutes.html?id=13 … 会議ID 13 のまとめを「線でつないだ地図（マップ）」で表示する
+                  中心（会議）→ 枝（決定事項・TODO・★・×・文字起こし）→ 項目 → くわしい説明 の順に、押したところだけ開く
                 ・minutes.html       … 会議の一覧を表示する
 -->
 <html lang="ja">
@@ -18,16 +18,84 @@
   <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
   <style>
     /* ベトナム語の文字（ế・ầ など）がくずれないように、ベトナム語に対応したフォントを先に使う（日本語は Yu Gothic UI） */
-    body { font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif; }
-    /* ★（重要）：左に黄色の線（会議画面と同じ） */
-    .row-important { border-left: 5px solid #ffc107; }
+    body { font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif; background: #f6f7f9; }
     /* 改行をそのまま表示し、長い行は折り返す（文字起こし・解説） */
     .keep-lines { white-space: pre-wrap; }
+    /* 「訳を表示」がオフのときは、訳（ベトナム語）をかくす */
+    .hide-vi .vi { display: none; }
+
+    /* ▼▼ まとめマップ（線でつないだ地図） ▼▼ ------------------------------------------- */
+    /*   --mid：ノード（四角）の高さの半分。線はこの高さでノードにつながる                    */
+    .map { --line: #adb5bd; --mid: 19px; display: flex; align-items: flex-start; overflow-x: auto; padding: 8px 4px 24px; }
+
+    /* 中心：会議 */
+    .map-root { flex: 0 0 auto; background: #1f2d3d; color: #fff; border-radius: 12px; padding: 10px 16px; min-width: 180px; }
+
+    /* 枝のリスト（ul）：左に線をかくためのすき間をあける */
+    .map-list { list-style: none; margin: 0; padding-left: 36px; position: relative; }
+    /* 親のノード → たての線 までの、横の線 */
+    .map-list::before { content: ""; position: absolute; left: 0; top: var(--mid); width: 18px; border-top: 2px solid var(--line); }
+    .map-list > li { position: relative; display: flex; align-items: flex-start; padding-bottom: 10px; }
+    /* たての線 → 各ノード までの、横の線 */
+    .map-list > li::before { content: ""; position: absolute; left: -18px; top: var(--mid); width: 18px; border-top: 2px solid var(--line); }
+    /* たての線（最初のノードの高さから、最後のノードの高さまで） */
+    .map-list > li::after { content: ""; position: absolute; left: -18px; top: 0; bottom: 0; border-left: 2px solid var(--line); }
+    .map-list > li:first-child::after { top: var(--mid); }
+    .map-list > li:last-child::after { bottom: auto; height: var(--mid); }
+    .map-list > li:only-child::after { display: none; }
+
+    /* ノード（押せる四角）共通 */
+    .map-node { min-height: 38px; border: 1px solid #dee2e6; border-radius: 10px; background: #fff;
+                padding: 6px 12px; text-align: left; white-space: nowrap; transition: background 0.15s; }
+    .map-node:hover { background: #eef2f6; }
+    .map-node.is-open { box-shadow: 0 0 0 2px rgba(13, 110, 253, 0.25); }
+    .map-node:disabled { opacity: 0.55; }
+
+    /* 枝のノード（色は枝ごと） */
+    .map-branch { font-weight: 600; border-left-width: 6px; }
+    .branch-decision { border-left-color: #198754; }
+    .branch-todo     { border-left-color: #0d6efd; }
+    .branch-star     { border-left-color: #ffc107; }
+    .branch-unclear  { border-left-color: #e35d6a; }
+    .branch-text     { border-left-color: #6c757d; }
+
+    /* 項目のノード（短い文字だけ。押すと下にくわしい説明が出る） */
+    .map-leaf { display: flex; flex-direction: column; align-items: flex-start; }
+    .map-item { max-width: 320px; overflow: hidden; text-overflow: ellipsis; border-left-width: 4px; }
+    .map-item.mine { background: #fff8e1; }
+    .map-time { color: #6c757d; font-size: 0.85em; margin-right: 6px; }
+
+    /* くわしい説明（カード） */
+    .map-detail { width: 440px; max-width: 80vw; margin-top: 6px; background: #fff; border: 1px solid #dee2e6;
+                  border-radius: 10px; padding: 12px 14px; box-shadow: 0 2px 6px rgba(0, 0, 0, 0.06);
+                  white-space: normal; animation: appear 0.2s ease-out; }
+    @keyframes appear { from { opacity: 0; transform: translateY(-4px); } to { opacity: 1; transform: none; } }
+    .word-card { background: #fff0f1; border-radius: 8px; padding: 10px 12px; margin-top: 8px; }
+    .word-card .word { font-size: 1.4em; font-weight: 700; }
+    mark { background: #ffd6da; padding: 0 2px; border-radius: 3px; }
+    .context-box { background: #f8f9fa; border-radius: 8px; padding: 8px 10px; margin-top: 8px; font-size: 0.9em; }
+    .context-box .near { background: #fff3cd; border-radius: 4px; }
+    .transcript-box { max-height: 320px; overflow-y: auto; }
+
+    /* 画面がせまいとき（スマホ・小さいウィンドウ）：横の地図 → たての木 に切りかえる */
+    @media (max-width: 991px) {
+      .map { flex-direction: column; }
+      .map-list { padding-left: 28px; margin-top: 10px; }
+      .map-list::before { display: none; }
+      .map-list > li { display: block; }
+      .map-list > li::before { left: -14px; width: 14px; }
+      .map-list > li::after { left: -14px; }
+      .map-list > li:first-child::after { top: -10px; }
+      .map-list > li:only-child::after { display: block; top: -10px; bottom: auto; height: calc(var(--mid) + 10px); }
+      .map-node { white-space: normal; }
+      .map-item { max-width: 100%; }
+    }
+    /* ▲▲ まとめマップ ▲▲ ------------------------------------------------------------- */
   </style>
 </head>
 
 <body>
-  <div class="container py-4">
+  <div class="container-fluid py-4" style="max-width: 1400px;">
 
     <!-- ▼▼ヘッダー▼▼--------------------------------- -->
     <header class="bg-success text-light p-3 mb-4 rounded d-flex justify-content-between align-items-center">
@@ -48,7 +116,7 @@
       <!-- ▼ 会議の一覧（URL に id がないとき） ▼ -->
       <section id="listSection" class="d-none">
         <h2 class="h5 mb-3">会議の一覧</h2>
-        <table class="table table-hover align-middle">
+        <table class="table table-hover align-middle bg-white">
           <thead class="table-light">
             <tr>
               <th style="width: 70px;">ID</th>
@@ -62,65 +130,37 @@
         </table>
       </section>
 
-      <!-- ▼ まとめ（URL に id があるとき） ▼ -->
+      <!-- ▼ まとめマップ（URL に id があるとき） ▼ -->
       <section id="detailSection" class="d-none">
-
-        <!-- 会議の情報 -->
-        <div class="mb-3">
-          <h2 id="meetingTitle" class="h4 mb-1"></h2>
-          <div class="text-muted">
-            <span id="meetingInfo"></span>
-            <span id="statusBadge" class="badge ms-2"></span>
-          </div>
-        </div>
 
         <!-- まとめの状態（どれか1つだけ表示する） -->
         <div id="waitingBox" class="alert alert-info d-none">
           <span class="spinner-border spinner-border-sm me-2"></span>
-          AI がまとめを作っています。できたら自動で表示します（混雑しているときは数分〜10分かかります）
+          AI がまとめを作っています。できたら自動で表示します（★・× は先に見られます）
         </div>
         <div id="doneBox" class="alert alert-success d-none">AI のまとめができました。</div>
         <div id="errorBox" class="alert alert-danger d-none">
-          まとめを作れませんでした（AI が混雑していた可能性があります）。下の「もう一度まとめる」を押してください。
+          まとめを作れませんでした（AI が混雑していた可能性があります）。「もう一度まとめる」を押してください。
         </div>
         <div id="noSummaryBox" class="alert alert-secondary d-none">
-          この会議のまとめはまだありません。下の「もう一度まとめる」を押すと作ります。
+          この会議のまとめはまだありません。「もう一度まとめる」を押すと作ります。
         </div>
         <div id="liveBox" class="alert alert-warning d-none">この会議はまだ終わっていません。</div>
 
-        <!-- ⑧ 要点：決定事項 -->
-        <h3 class="h5 mt-4">決定事項</h3>
-        <ul id="decisionList" class="list-group mb-4"></ul>
+        <!-- 操作：全部開く・全部閉じる・訳の表示・もう一度まとめる -->
+        <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+          <button id="openAllBtn" class="btn btn-sm btn-outline-secondary">すべて開く</button>
+          <button id="closeAllBtn" class="btn btn-sm btn-outline-secondary">すべて閉じる</button>
+          <div class="form-check form-switch ms-2">
+            <input id="viSwitch" class="form-check-input" type="checkbox" checked>
+            <label for="viSwitch" class="form-check-label">訳（ベトナム語）を表示</label>
+          </div>
+          <span class="text-muted small ms-2">枝を押すと開きます。項目を押すと、くわしい説明が出ます。</span>
+          <button id="remakeBtn" class="btn btn-sm btn-outline-primary ms-auto">もう一度まとめる</button>
+        </div>
 
-        <!-- ⑧ 要点：TODO（自分の TODO は黄色） -->
-        <h3 class="h5">TODO</h3>
-        <table class="table table-bordered align-middle mb-4">
-          <thead class="table-light">
-            <tr>
-              <th>やること</th>
-              <th style="width: 160px;">担当</th>
-              <th style="width: 180px;">期限</th>
-            </tr>
-          </thead>
-          <tbody id="todoList"></tbody>
-        </table>
-
-        <!-- ★を付けた発言（字幕から。AI を使わないので、まとめ作成中でも見られる） -->
-        <h3 class="h5">★ 重要な発言 <span id="starCount" class="badge bg-warning text-dark"></span></h3>
-        <div id="starList" class="list-group mb-4"></div>
-
-        <!-- ⑨ ×の見直し：わからなかった発言と、AI の解説 -->
-        <h3 class="h5">× わからなかった所 <span id="unclearCount" class="badge bg-danger"></span></h3>
-        <div id="unclearList" class="mb-4"></div>
-
-        <!-- 文字起こし（長いので、最初は閉じておく） -->
-        <details class="mb-4">
-          <summary class="h5">文字起こし（録音から AI が作成）</summary>
-          <pre id="transcriptText" class="keep-lines bg-light border rounded p-3 mt-2"></pre>
-        </details>
-
-        <!-- もう一度まとめる -->
-        <button id="remakeBtn" class="btn btn-outline-primary">もう一度まとめる</button>
+        <!-- まとめマップ（ここに JavaScript で地図を作る） -->
+        <div id="mapArea" class="bg-white border rounded p-3"></div>
       </section>
 
     </main>
