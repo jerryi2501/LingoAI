@@ -11,11 +11,15 @@
                 ・POST /api/meetings/{id}/end        会議を終了して、まとめ作りを始める（裏で動く）
                 ・POST /api/meetings/{id}/summary    まとめを作り直す（失敗したときなど）
                 ・POST /api/meetings/{id}/audio      会議の録音ファイルを受け取って保存する
+                ・GET  /api/meetings                 会議の一覧を返す
+                ・GET  /api/meetings/{id}            会議のまとめ（決定事項・TODO・★・×の解説・文字起こし）を返す
                 ・/static/〜            テスト画面（HTML・JS）を表示する
+                ・起動したとき：まとめの途中で止まった会議を「エラー」にする（作り直せるように）
 """
 
 # ▼▼ ライブラリの読み込み ▼▼ ---------------------------
 # Python に最初から入っているもの
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 # あとからインストールしたもの
@@ -24,7 +28,10 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # 自分で作ったもの
-from app.database import create_meeting, end_meeting, save_audio_path, save_subtitles, set_meeting_status
+from app.database import (
+    create_meeting, end_meeting, get_explanations, get_meeting, get_meetings, get_subtitles, get_todos,
+    reset_unfinished_summaries, save_audio_path, save_subtitles, set_meeting_status,
+)
 from app.live_token import create_live_token
 from app.summary import make_summary
 # ▲▲ ライブラリの読み込み ▲▲ ---------------------------
@@ -45,8 +52,26 @@ RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
 # ▲▲ 設定値 ▲▲ -----------------------------------------
 
 
+# ==================================================
+# サーバーを起動するとき・止めるときに動かす処理（lifespan）
+#   yield の前：起動するときに1回だけ ／ yield の後：止めるとき
+# ==================================================
+@asynccontextmanager
+async def lifespan(app):
+    # 【処理1】前回サーバーを止めたときに「まとめ中」だった会議を「エラー」にする（作り直せるように）
+    try:
+        count = reset_unfinished_summaries()
+        if count > 0:
+            print("起動：まとめの途中で止まった会議を " + str(count) + " 件「エラー」にしました（まとめ画面で作り直せます）")
+    except Exception as error:
+        print("起動：DB を確認できませんでした（" + str(error) + "）")
+
+    # 【処理2】ここでサーバーが動き始める
+    yield
+
+
 # アプリ本体を作る（uvicorn はこの「app」という名前の変数を探して起動する）
-app = FastAPI(title="LingoAI API")
+app = FastAPI(title="LingoAI API", lifespan=lifespan)
 
 
 # ==================================================
@@ -100,6 +125,7 @@ def live_token(body: LiveTokenRequest):
     # 【処理2】一時トークンを作って返す（再開ハンドルがあれば一緒に渡す）
     token_data = create_live_token(body.target_language, body.handle)
     return token_data
+
 
 # ==================================================
 # POST /api/meetings
@@ -238,6 +264,111 @@ async def upload_audio(meeting_id: int, request: Request):
     return {"audio_path": audio_path, "size": size}
 
 
+# ==================================================
+# 共通：改行で区切られた文字を、1行ずつのリストにする（空の行は入れない）
+#   例: "決定1\n決定2" → ["決定1", "決定2"] ／ None → []
+# ==================================================
+def split_lines(text):
+    lines = []
+    if text is None:
+        return lines
+    for line in text.split("\n"):
+        line = line.strip()
+        if line != "":
+            lines.append(line)
+    return lines
+
+
+# ==================================================
+# GET /api/meetings
+# 会議の一覧を返す（まとめ画面で、見る会議を選ぶために使う）
+# ==================================================
+@app.get("/api/meetings")
+def list_meetings():
+    return get_meetings()
+
+
+# ==================================================
+# GET /api/meetings/{meeting_id}
+# 会議のまとめを返す（まとめ画面で使う）
+#   ・会議の情報・決定事項・TODO・★の発言・×の発言と解説・文字起こしを、1回でまとめて返す
+#   ・まとめ作成中（summarizing）でも、★・× の発言は字幕から先に返す
+# ==================================================
+@app.get("/api/meetings/{meeting_id}")
+def get_meeting_summary(meeting_id: int):
+    # 【処理1】会議を読む。なければ 404 エラーを返す
+    meeting = get_meeting(meeting_id)
+    if meeting is None:
+        raise HTTPException(status_code=404, detail="会議が見つかりません")
+
+    # 【処理2】会議の長さ（秒）を計算する（まだ終わっていなければ None）
+    duration_sec = None
+    if meeting["ended_at"] is not None:
+        duration_sec = int((meeting["ended_at"] - meeting["started_at"]).total_seconds())
+
+    # 【処理3】TODO を読む（is_mine は 0／1 で保存してあるので、True／False に変える）
+    todos = []
+    for todo in get_todos(meeting_id):
+        todos.append({
+            "content": todo["content"],
+            "assignee": todo["assignee"],
+            "due": todo["due"],
+            "is_mine": todo["is_mine"] == 1,
+        })
+
+    # 【処理4】×の解説を「行番号 → 解説」の辞書にする（あとで×の行と組み合わせるため）
+    explanation_map = {}
+    for item in get_explanations(meeting_id):
+        explanation_map[item["row_no"]] = item
+
+    # 【処理5】字幕から、★を付けた行と×を付けた行を集める
+    starred = []
+    unclear = []
+    for row in get_subtitles(meeting_id):
+        # ★を付けた行
+        if row["is_important"] == 1:
+            starred.append({
+                "row_no": row["row_no"],
+                "speaker": row["speaker"],
+                "elapsed_sec": row["elapsed_sec"],
+                "original_text": row["original_text"],
+                "translated_text": row["translated_text"],
+            })
+        # ×を付けた行（解説があれば一緒に入れる。まだなければ None）
+        if row["is_unclear"] == 1:
+            expression = None
+            meaning = None
+            if row["row_no"] in explanation_map:
+                expression = explanation_map[row["row_no"]]["expression"]
+                meaning = explanation_map[row["row_no"]]["meaning"]
+            unclear.append({
+                "row_no": row["row_no"],
+                "elapsed_sec": row["elapsed_sec"],
+                "original_text": row["original_text"],
+                "translated_text": row["translated_text"],
+                "expression": expression,
+                "meaning": meaning,
+            })
+
+    # 【処理6】まとめて返す（日時は FastAPI が自動で "2026-11-29T00:01:49" の形の文字にしてくれる）
+    return {
+        "meeting": {
+            "id": meeting["id"],
+            "title": meeting["title"],
+            "target_lang": meeting["target_lang"],
+            "my_name": meeting["my_name"],
+            "status": meeting["status"],
+            "started_at": meeting["started_at"],
+            "ended_at": meeting["ended_at"],
+            "duration_sec": duration_sec,
+            "has_audio": meeting["audio_path"] is not None,
+        },
+        "decisions": split_lines(meeting["decisions"]),
+        "todos": todos,
+        "starred": starred,
+        "unclear": unclear,
+        "transcript": meeting["transcript"],
+    }
 
 
 # ==================================================

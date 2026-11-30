@@ -11,6 +11,7 @@
                 ⑤ ★×（★＝重要、×＝わからない。あとで見直す・会議のまとめに使う）
                 ⑥ 名前の通知（相手の字幕に自分の名前が出たら、黄色にして音で知らせる）
                 ⑦ 保存（会議を登録し、字幕・★× を30秒ごとと会議の終わりにサーバーへ送る）
+                   会議の終わりに「まとめを見る」ボタンを出す（まとめ画面 minutes.html を開く）
                 ⑧ 録音（相手の声＋「自分」がオンの間の声を1つに混ぜて録音し、会議の終わりにサーバーへ送る）
 */
 
@@ -31,6 +32,7 @@ const endButton = doc.querySelector("#endBtn");
 const selfButton = doc.querySelector("#selfBtn");
 const recBadge = doc.querySelector("#recBadge");
 const meetingRecBadge = doc.querySelector("#meetingRecBadge");
+const minutesLink = doc.querySelector("#minutesLink");
 const meterBar = doc.querySelector("#meterBar");
 const chunkCountText = doc.querySelector("#chunkCount");
 const subtitleArea = doc.querySelector("#subtitleArea");
@@ -669,7 +671,7 @@ startButton.onclick = async function () {
         meetingStartTime = Date.now();      // 字幕の時刻は、ここから数える
         readMyNames();                      // 自分の名前を読み取っておく
         meetingId = await createMeeting();  // サーバーに会議を登録する（できなければ null）
-                if (meetingId !== null) {
+        if (meetingId !== null) {
             startRecording(stream);         // 保存できるときだけ録音する
         }
         await startAudio(otherChannel, stream);
@@ -1141,6 +1143,10 @@ async function finishMeeting() {
             throw new Error("（" + response.status + "）");
         }
         writeLog("会議を保存しました（会議ID：" + id + "）。AI がまとめを作っています（1〜2分）");
+
+        // 【処理4】この会議のまとめ画面へのボタンを出す（押すと別のタブで開く）
+        minutesLink.href = "/static/minutes.html?id=" + id;
+        minutesLink.classList.remove("d-none");
     } catch (error) {
         writeLog("会議を終了にできませんでした" + error.message);
     }
@@ -1154,6 +1160,7 @@ function clearSubtitles() {
     otherChannel.row = null;
     updateMarkList();               // ★×の一覧と件数も 0 に戻す
     saveStatusText.textContent = "";
+    minutesLink.classList.add("d-none");    // 前の会議の「まとめを見る」ボタンをかくす
 }
 
 // 決めた時間（ミリ秒）だけ待つ

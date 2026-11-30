@@ -1,0 +1,135 @@
+<!DOCTYPE html>
+<!--
+    ファイル名: minutes.html
+    作成日:     2026/11/30
+    作成者:     nguyen dinh thai
+    内容:       会議のまとめ画面（決定事項・TODO・★の発言・×の解説・文字起こし）と会議の一覧。
+                画面の形だけ。動きは js/minutes.js
+                ・minutes.html?id=13 … 会議ID 13 のまとめを表示する
+                ・minutes.html       … 会議の一覧を表示する
+-->
+<html lang="ja">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>LingoAI - 会議のまとめ</title>
+  <!-- bootstrap CSS 読み込み -->
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <style>
+    /* ベトナム語の文字（ế・ầ など）がくずれないように、ベトナム語に対応したフォントを先に使う（日本語は Yu Gothic UI） */
+    body { font-family: "Segoe UI", "Yu Gothic UI", "Meiryo", sans-serif; }
+    /* ★（重要）：左に黄色の線（会議画面と同じ） */
+    .row-important { border-left: 5px solid #ffc107; }
+    /* 改行をそのまま表示し、長い行は折り返す（文字起こし・解説） */
+    .keep-lines { white-space: pre-wrap; }
+  </style>
+</head>
+
+<body>
+  <div class="container py-4">
+
+    <!-- ▼▼ヘッダー▼▼--------------------------------- -->
+    <header class="bg-success text-light p-3 mb-4 rounded d-flex justify-content-between align-items-center">
+      <h1 class="h4 m-0">LingoAI 会議のまとめ</h1>
+      <div>
+        <a href="/static/minutes.html" class="btn btn-sm btn-light">会議の一覧</a>
+        <a href="/static/meeting.html" class="btn btn-sm btn-outline-light ms-1">会議画面へ</a>
+      </div>
+    </header>
+    <!-- ▲▲ヘッダー▲▲--------------------------------- -->
+
+    <!-- ▼▼メイン▼▼----------------------------------- -->
+    <main>
+
+      <!-- エラーなどのメッセージ -->
+      <div id="message" class="alert alert-danger d-none"></div>
+
+      <!-- ▼ 会議の一覧（URL に id がないとき） ▼ -->
+      <section id="listSection" class="d-none">
+        <h2 class="h5 mb-3">会議の一覧</h2>
+        <table class="table table-hover align-middle">
+          <thead class="table-light">
+            <tr>
+              <th style="width: 70px;">ID</th>
+              <th>会議名</th>
+              <th style="width: 180px;">日時</th>
+              <th style="width: 120px;">状態</th>
+              <th style="width: 140px;"></th>
+            </tr>
+          </thead>
+          <tbody id="meetingList"></tbody>
+        </table>
+      </section>
+
+      <!-- ▼ まとめ（URL に id があるとき） ▼ -->
+      <section id="detailSection" class="d-none">
+
+        <!-- 会議の情報 -->
+        <div class="mb-3">
+          <h2 id="meetingTitle" class="h4 mb-1"></h2>
+          <div class="text-muted">
+            <span id="meetingInfo"></span>
+            <span id="statusBadge" class="badge ms-2"></span>
+          </div>
+        </div>
+
+        <!-- まとめの状態（どれか1つだけ表示する） -->
+        <div id="waitingBox" class="alert alert-info d-none">
+          <span class="spinner-border spinner-border-sm me-2"></span>
+          AI がまとめを作っています。できたら自動で表示します（混雑しているときは数分〜10分かかります）
+        </div>
+        <div id="doneBox" class="alert alert-success d-none">AI のまとめができました。</div>
+        <div id="errorBox" class="alert alert-danger d-none">
+          まとめを作れませんでした（AI が混雑していた可能性があります）。下の「もう一度まとめる」を押してください。
+        </div>
+        <div id="noSummaryBox" class="alert alert-secondary d-none">
+          この会議のまとめはまだありません。下の「もう一度まとめる」を押すと作ります。
+        </div>
+        <div id="liveBox" class="alert alert-warning d-none">この会議はまだ終わっていません。</div>
+
+        <!-- ⑧ 要点：決定事項 -->
+        <h3 class="h5 mt-4">決定事項</h3>
+        <ul id="decisionList" class="list-group mb-4"></ul>
+
+        <!-- ⑧ 要点：TODO（自分の TODO は黄色） -->
+        <h3 class="h5">TODO</h3>
+        <table class="table table-bordered align-middle mb-4">
+          <thead class="table-light">
+            <tr>
+              <th>やること</th>
+              <th style="width: 160px;">担当</th>
+              <th style="width: 180px;">期限</th>
+            </tr>
+          </thead>
+          <tbody id="todoList"></tbody>
+        </table>
+
+        <!-- ★を付けた発言（字幕から。AI を使わないので、まとめ作成中でも見られる） -->
+        <h3 class="h5">★ 重要な発言 <span id="starCount" class="badge bg-warning text-dark"></span></h3>
+        <div id="starList" class="list-group mb-4"></div>
+
+        <!-- ⑨ ×の見直し：わからなかった発言と、AI の解説 -->
+        <h3 class="h5">× わからなかった所 <span id="unclearCount" class="badge bg-danger"></span></h3>
+        <div id="unclearList" class="mb-4"></div>
+
+        <!-- 文字起こし（長いので、最初は閉じておく） -->
+        <details class="mb-4">
+          <summary class="h5">文字起こし（録音から AI が作成）</summary>
+          <pre id="transcriptText" class="keep-lines bg-light border rounded p-3 mt-2"></pre>
+        </details>
+
+        <!-- もう一度まとめる -->
+        <button id="remakeBtn" class="btn btn-outline-primary">もう一度まとめる</button>
+      </section>
+
+    </main>
+    <!-- ▲▲メイン▲▲----------------------------------- -->
+
+  </div>
+
+  <!-- 画面の動き（JavaScript）の読み込み -->
+  <script src="/static/js/minutes.js"></script>
+</body>
+
+</html>

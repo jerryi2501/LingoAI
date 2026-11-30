@@ -13,6 +13,10 @@
                 ・get_subtitles()     会議の字幕を全部読む
                 ・set_meeting_status() 会議の状態を変える
                 ・save_summary()      会議のまとめ（文字起こし・決定事項・TODO・×の解説）を保存する
+                ・get_meetings()      会議の一覧を読む（新しい順）
+                ・get_todos()         会議の TODO を読む
+                ・get_explanations()  ×を付けた字幕の解説を読む
+                ・reset_unfinished_summaries()  「まとめ中」のまま止まった会議を「エラー」にする（サーバー起動時）
 """
 
 # ▼▼ ライブラリの読み込み ▼▼ ---------------------------
@@ -461,7 +465,9 @@ def save_summary(meeting_id, result, unclear_row_nos):
             if i >= len(unclear_row_nos):
                 break
             item = result.unclear[i]
-            cursor.execute(sql, (item.expression[:255], item.meaning, meeting_id, unclear_row_nos[i]))
+            # 解説は「意味の説明」と「やさしい日本語」を改行でつないで、1つの列に保存する
+            meaning = item.meaning + "\n" + "やさしい日本語：" + item.easy_japanese
+            cursor.execute(sql, (item.expression[:255], meaning, meeting_id, unclear_row_nos[i]))
 
         # 【処理5】文字起こしと決定事項（リストを改行でつないで、1つの文字にする）を保存して、状態を done にする
         transcript = "\n".join(result.transcript)
@@ -484,6 +490,154 @@ def save_summary(meeting_id, result, unclear_row_nos):
 
     finally:
         # 【処理8】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議の一覧を読む（新しい会議が上）
+#   戻り値: 会議のリスト（1件は dict。例: meeting["title"]）
+# ==================================================
+def get_meetings():
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # 【処理2】SELECT 文を作って実行する（ログインができるまでは、ユーザーID＝1 の会議だけ）
+        sql = ""
+        sql += "SELECT id, title, status, started_at, ended_at "
+        sql += "FROM meetings "
+        sql += "WHERE user_id = %s "
+        sql += "ORDER BY id DESC"
+        print(sql)
+        cursor.execute(sql, (USER_ID,))
+
+        # 【処理3】全部受け取って返す
+        return cursor.fetchall()
+
+    finally:
+        # 【処理4】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議の TODO を読む（AI が作った順）
+#   戻り値: TODO のリスト（1件は dict。例: todo["content"]）
+# ==================================================
+def get_todos(meeting_id):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # 【処理2】SELECT 文を作って実行する
+        sql = ""
+        sql += "SELECT id, content, assignee, due, is_mine "
+        sql += "FROM todos "
+        sql += "WHERE meeting_id = %s "
+        sql += "ORDER BY id"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理3】全部受け取って返す
+        return cursor.fetchall()
+
+    finally:
+        # 【処理4】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# ×を付けた字幕の解説を読む（字幕の行番号の順）
+#   ・解説表には字幕ID しかないので、字幕表と結合（JOIN）して、行番号も一緒に読む
+#   戻り値: 解説のリスト（1件は dict。例: item["row_no"], item["expression"]）
+# ==================================================
+def get_explanations(meeting_id):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # 【処理2】SELECT 文を作って実行する（解説表 e と 字幕表 s を、字幕ID で結合する）
+        sql = ""
+        sql += "SELECT s.row_no, e.expression, e.meaning "
+        sql += "FROM explanations e "
+        sql += "INNER JOIN subtitles s ON e.subtitle_id = s.id "
+        sql += "WHERE s.meeting_id = %s "
+        sql += "ORDER BY s.row_no"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理3】全部受け取って返す
+        return cursor.fetchall()
+
+    finally:
+        # 【処理4】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 「まとめ中」のまま止まった会議を「エラー」にする（サーバーを起動したときに1回だけ呼ぶ）
+#   ・まとめは裏の仕事なので、サーバーを止める（再起動する）と途中で消えてしまう
+#   ・そのままだと「まとめ中」から変わらず、まとめ画面の「もう一度まとめる」も押せないため、
+#     「エラー」にして、作り直せるようにする
+#   戻り値: 変えた会議の数
+# ==================================================
+def reset_unfinished_summaries():
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】UPDATE 文を作って実行する
+        sql = ""
+        sql += "UPDATE meetings "
+        sql += "SET status = 'error' "
+        sql += "WHERE status = 'summarizing'"
+        print(sql)
+        cursor.execute(sql)
+        count = cursor.rowcount
+
+        # 【処理3】正常終了ならコミット
+        conn.commit()
+        return count
+
+    except Exception as error:
+        # 【処理4】エラーの場合は、ロールバックを行う
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理5】MySQL との接続を切断する
         if cursor is not None:
             cursor.close()
         if conn is not None:

@@ -25,16 +25,22 @@ from app.database import get_meeting, get_subtitles, save_summary, set_meeting_s
 
 
 # ▼▼ 設定値 ▼▼ -----------------------------------------
-# 使うモデル（上から順に試す。混んでいる（503）ときは次のモデルへ）
+# 使うモデル（上から順に試す。混んでいる（503）・時間切れのときは次のモデルへ）
+#   2026/11 の実測（無料枠）で一番安定していた 3.6 を先頭にした
+#   （3.8・3.7 は 503 がよく出て、返事がないまま5分待たされることもあった）
 SUMMARY_MODELS = [
+    "gemini-3.6-flash",
     "gemini-3.8-flash",
     "gemini-3.7-flash",
-    "gemini-3.6-flash",
     "gemini-3.5-flash",
     "gemini-flash-latest",
     "gemini-flash-lite-latest",
 ]
-TIMEOUT_MS = 300000         # 1つのモデルを待つ最長時間（ミリ秒）＝5分（長い会議は時間がかかる）
+# 1つのモデルを待つ時間（ミリ秒）＝ 基本の2分 ＋ 会議1分につき4秒
+#   例：会議2分 → 約2分8秒、会議1時間 → 6分（長い会議ほど、AI が文字起こしを書く時間も長い）
+#   返事がないモデルを長く待たず、早めに次のモデルへ切り替えるため
+BASE_TIMEOUT_MS = 120000
+TIMEOUT_PER_MINUTE_MS = 4000
 BACKEND_DIR = Path(__file__).parent.parent      # backend フォルダ（録音ファイルの場所の基準）
 
 # 言語コード → 言語名（プロンプトに書く）
@@ -60,7 +66,8 @@ class TodoItem(BaseModel):
 
 class UnclearItem(BaseModel):
     expression: str     # わからなかったと思われる表現（原文から短く）
-    meaning: str        # 意味の説明（ベトナム語）と、やさしい日本語での言い換え
+    meaning: str        # 意味の説明（ベトナム語）
+    easy_japanese: str  # やさしい日本語での言い換え（別の項目にして、表示を毎回同じ形にする）
 
 
 class SummaryResult(BaseModel):
@@ -128,7 +135,7 @@ def make_prompt(my_name, target_lang, subtitles, has_audio):
     prompt += star_lines
     prompt += "5. unclear：利用者が会議中に×（わからない）を付けた発言の解説。下の一覧と同じ順番・同じ件数で作る。\n"
     prompt += "   expression はわからなかったと思われる表現を原文から短く抜き出す、\n"
-    prompt += "   meaning は「" + language + "での意味の説明」と「やさしい日本語での言い換え」を書く。\n"
+    prompt += "   meaning は" + language + "での意味の説明だけ、easy_japanese はやさしい日本語での言い換えだけを書く。\n"
     prompt += unclear_lines
     prompt += "\n"
     prompt += "注意：★・× の原文は会議中の自動字幕なので、誤りがあることがある。録音の同じ時刻の発言を正しいものとする。\n"
@@ -147,19 +154,35 @@ def make_prompt(my_name, target_lang, subtitles, has_audio):
 
 
 # ==================================================
+# 1つのモデルを待つ時間（ミリ秒）を、会議の長さから決める
+#   引数:   meeting  会議の情報（started_at・ended_at を使う）
+# ==================================================
+def decide_timeout(meeting):
+    # 【処理1】会議の長さ（分）を計算する（終了日時がなければ 0 分として扱う）
+    meeting_minutes = 0
+    if meeting["started_at"] is not None and meeting["ended_at"] is not None:
+        meeting_minutes = (meeting["ended_at"] - meeting["started_at"]).total_seconds() / 60
+
+    # 【処理2】基本の2分 ＋ 会議1分につき4秒
+    return BASE_TIMEOUT_MS + int(meeting_minutes * TIMEOUT_PER_MINUTE_MS)
+
+
+# ==================================================
 # Gemini に聞く（モデルを上から順に試す）
+#   引数:   contents    AI に送るもの（録音・プロンプト）
+#           timeout_ms  1つのモデルを待つ時間（ミリ秒）
 #   戻り値: SummaryResult（AI が作ったまとめ）
 # ==================================================
-def ask_gemini(contents):
+def ask_gemini(contents, timeout_ms):
     # 【処理1】答えの形（JSON）と、待つ時間を決める
     #   response_schema：SummaryResult の形で答えてもらう
     #   automatic_function_calling：ツール（関数呼び出し）は使わない（余計な注意メッセージが出なくなる）
-    #   http_options：待つ時間は TIMEOUT_MS まで、失敗しても同じモデルでやり直さない（すぐ次のモデルへ）
+    #   http_options：待つ時間は timeout_ms まで、失敗しても同じモデルでやり直さない（すぐ次のモデルへ）
     config = types.GenerateContentConfig(
         response_mime_type="application/json",
         response_schema=SummaryResult,
         automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        http_options=types.HttpOptions(timeout=TIMEOUT_MS, retry_options=types.HttpRetryOptions(attempts=1)),
+        http_options=types.HttpOptions(timeout=timeout_ms, retry_options=types.HttpRetryOptions(attempts=1)),
     )
 
     # 【処理2】モデルを1つずつ試す（失敗したら次のモデル）
@@ -184,13 +207,14 @@ def ask_gemini(contents):
 # ==================================================
 # 録音（または字幕）から、まとめを作る（DB は使わない部分）
 #   引数:   audio_path  録音ファイルの場所（なければ None）
+#           timeout_ms  1つのモデルを待つ時間（ミリ秒）
 #   戻り値: SummaryResult
 # ==================================================
-def summarize(audio_path, my_name, target_lang, subtitles):
+def summarize(audio_path, my_name, target_lang, subtitles, timeout_ms):
     # 【処理1】録音がなければ、字幕から作る
     if audio_path is None:
         prompt = make_prompt(my_name, target_lang, subtitles, False)
-        return ask_gemini([prompt])
+        return ask_gemini([prompt], timeout_ms)
 
     # 【処理2】録音ファイルを Gemini にアップロードする（長い会議でも送れるように Files API を使う）
     uploaded = client.files.upload(file=str(BACKEND_DIR / audio_path), config={"mime_type": "audio/webm"})
@@ -202,7 +226,7 @@ def summarize(audio_path, my_name, target_lang, subtitles):
 
         # 【処理4】録音とプロンプトを送って、まとめを作ってもらう
         prompt = make_prompt(my_name, target_lang, subtitles, True)
-        return ask_gemini([uploaded, prompt])
+        return ask_gemini([uploaded, prompt], timeout_ms)
     finally:
         # 【処理5】アップロードした録音は、使い終わったら消す
         client.files.delete(name=uploaded.name)
@@ -224,14 +248,18 @@ def make_summary(meeting_id):
             if subtitles[i]["is_unclear"] == 1:
                 unclear_row_nos.append(subtitles[i]["row_no"])
 
-        # 【処理3】まとめを作る
-        result = summarize(meeting["audio_path"], meeting["my_name"], meeting["target_lang"], subtitles)
+        # 【処理3】1つのモデルを待つ時間を、会議の長さから決める
+        timeout_ms = decide_timeout(meeting)
+        print("まとめ：会議ID " + str(meeting_id) + " を作ります（1つのモデルを最大 " + str(timeout_ms // 1000) + " 秒待つ）")
 
-        # 【処理4】DB に保存する（状態は done になる）
+        # 【処理4】まとめを作る
+        result = summarize(meeting["audio_path"], meeting["my_name"], meeting["target_lang"], subtitles, timeout_ms)
+
+        # 【処理5】DB に保存する（状態は done になる）
         save_summary(meeting_id, result, unclear_row_nos)
         print("まとめ：会議ID " + str(meeting_id) + " のまとめを保存しました")
 
     except Exception as error:
-        # 【処理5】失敗したら、状態を error にする（あとで、もう一度作れる）
+        # 【処理6】失敗したら、状態を error にする（あとで、もう一度作れる）
         print("まとめ：会議ID " + str(meeting_id) + " のまとめに失敗しました：" + str(error))
         set_meeting_status(meeting_id, "error")
