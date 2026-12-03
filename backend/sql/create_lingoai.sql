@@ -3,7 +3,8 @@ LingoAI データベース構築　DDL文
 ファイル名：create_lingoai.sql
 制作者：nguyen dinh thai
 作成日：2026/11/18
-内容：テーブル定義書（データ設計）の Must の4テーブルを作る
+更新日：2026/12/01（会議表に「概要」、目次表・要点表を追加：話題ごとの要点まとめのため）
+内容：テーブル定義書（データ設計）の Must のテーブルを作る
 実行方法：mysql に root でログインして、次の2行を実行する
           USE lingoai;
           source C:/Sites/LingoAI/backend/sql/create_lingoai.sql
@@ -34,6 +35,7 @@ CREATE TABLE meetings(
     audio_path  VARCHAR(255),
     transcript  MEDIUMTEXT,
     decisions   TEXT,
+    overview    TEXT,
     PRIMARY KEY(id),
     FOREIGN KEY(user_id) REFERENCES users(id),
     INDEX MEE_START_IDX(started_at)
@@ -77,6 +79,28 @@ CREATE TABLE explanations(
     meaning     TEXT NOT NULL,
     PRIMARY KEY(id),
     FOREIGN KEY(subtitle_id) REFERENCES subtitles(id) ON DELETE CASCADE
+);
+
+-- 目次表（2026/12/01 追加：まとめの話題。題名は「日本語 ／ ベトナム語」）
+CREATE TABLE topics(
+    id          INT AUTO_INCREMENT,
+    meeting_id  INT NOT NULL,
+    title       VARCHAR(255) NOT NULL,
+    start_sec   INT NOT NULL,
+    end_sec     INT NOT NULL,
+    PRIMARY KEY(id),
+    FOREIGN KEY(meeting_id) REFERENCES meetings(id)
+);
+
+-- 要点表（2026/12/01 追加：話題の中の要点と、それが話された時刻。話題を削除すると一緒に削除）
+CREATE TABLE key_points(
+    id          INT AUTO_INCREMENT,
+    topic_id    INT NOT NULL,
+    elapsed_sec INT NOT NULL,
+    content     TEXT NOT NULL,
+    is_main     TINYINT(1) NOT NULL DEFAULT 0,
+    PRIMARY KEY(id),
+    FOREIGN KEY(topic_id) REFERENCES topics(id) ON DELETE CASCADE
 );
 
 

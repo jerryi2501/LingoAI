@@ -12,7 +12,7 @@
                 ・POST /api/meetings/{id}/summary    まとめを作り直す（失敗したときなど）
                 ・POST /api/meetings/{id}/audio      会議の録音ファイルを受け取って保存する
                 ・GET  /api/meetings                 会議の一覧を返す
-                ・GET  /api/meetings/{id}            会議のまとめ（決定事項・TODO・★・×の解説・文字起こし）を返す
+                ・GET  /api/meetings/{id}            会議のまとめ（概要・話題ごとの要点・決定事項・TODO・★・×の解説・文字起こし）を返す
                 ・/static/〜            テスト画面（HTML・JS）を表示する
                 ・起動したとき：まとめの途中で止まった会議を「エラー」にする（作り直せるように）
 """
@@ -29,8 +29,8 @@ from pydantic import BaseModel
 
 # 自分で作ったもの
 from app.database import (
-    create_meeting, end_meeting, get_explanations, get_meeting, get_meetings, get_subtitles, get_todos,
-    reset_unfinished_summaries, save_audio_path, save_subtitles, set_meeting_status,
+    create_meeting, end_meeting, get_explanations, get_key_points, get_meeting, get_meetings, get_subtitles,
+    get_todos, get_topics, reset_unfinished_summaries, save_audio_path, save_subtitles, set_meeting_status,
 )
 from app.live_token import create_live_token
 from app.summary import make_summary
@@ -291,7 +291,7 @@ def list_meetings():
 # ==================================================
 # GET /api/meetings/{meeting_id}
 # 会議のまとめを返す（まとめ画面で使う）
-#   ・会議の情報・決定事項・TODO・★の発言・×の発言と解説・文字起こしを、1回でまとめて返す
+#   ・会議の情報・概要・話題ごとの要点・決定事項・TODO・★の発言・×の発言と解説・文字起こしを、1回でまとめて返す
 #   ・まとめ作成中（summarizing）でも、★・× の発言は字幕から先に返す
 # ==================================================
 @app.get("/api/meetings/{meeting_id}")
@@ -350,7 +350,27 @@ def get_meeting_summary(meeting_id: int):
                 "meaning": meaning,
             })
 
-    # 【処理6】まとめて返す（日時は FastAPI が自動で "2026-11-29T00:01:49" の形の文字にしてくれる）
+    # 【処理6】話題を読み、それぞれの話題に要点を入れる（話題ID → 話題 の辞書で探す）
+    topics = []
+    topic_map = {}
+    for row in get_topics(meeting_id):
+        topic = {
+            "title": row["title"],
+            "start_sec": row["start_sec"],
+            "end_sec": row["end_sec"],
+            "points": [],
+        }
+        topics.append(topic)
+        topic_map[row["id"]] = topic
+    for row in get_key_points(meeting_id):
+        if row["topic_id"] in topic_map:
+            topic_map[row["topic_id"]]["points"].append({
+                "elapsed_sec": row["elapsed_sec"],
+                "content": row["content"],
+                "is_main": row["is_main"] == 1,
+            })
+
+    # 【処理7】まとめて返す（日時は FastAPI が自動で "2026-11-29T00:01:49" の形の文字にしてくれる）
     return {
         "meeting": {
             "id": meeting["id"],
@@ -363,6 +383,8 @@ def get_meeting_summary(meeting_id: int):
             "duration_sec": duration_sec,
             "has_audio": meeting["audio_path"] is not None,
         },
+        "overview": meeting["overview"],
+        "topics": topics,
         "decisions": split_lines(meeting["decisions"]),
         "todos": todos,
         "starred": starred,

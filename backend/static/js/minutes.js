@@ -9,6 +9,8 @@
                 ④ まとめを読む（AI がまとめを作っている間は、10秒ごとに読み直す）
                 ⑤ まとめマップを作る：中心（会議）→ 枝 → 項目 → くわしい説明 → 前後の会話
                    「わからないを、そのままにしない」ために、押したところだけ開く（一度に全部見せない）
+                   2026/12/01 追加：概要、枝「大事な要点」「話題ごとの要点」
+                   （要点には話された時刻が付いているので、「前後の会話」で元の発言をすぐ確かめられる）
                 ⑥ 操作（すべて開く・すべて閉じる・訳の表示・もう一度まとめる）
     注意:       サーバーから来た文字は、すべて textContent で表示する（innerHTML は使わない）
                 → 字幕に「<script>」のような文字が入っていても、プログラムとして動かないようにするため
@@ -37,6 +39,7 @@ const POLL_INTERVAL_MS = 10000;  // AI がまとめを作っている間、読�
 const BILINGUAL_MARK = "／";     // 決定事項・TODO の「日本語 ／ ベトナム語」の区切り
 const LABEL_CHARS = 24;          // 項目のノードに出す文字数（長い文は「…」で切る）
 const FIRST_ITEMS = 5;           // 1つの枝で最初に見せる項目の数（残りは「あと N 件」で開く）
+const FIRST_TOPICS = 12;         // 「話題ごとの要点」は目次なので、多めに見せる
 const CONTEXT_SEC = 30;          // 「前後の会話」：その発言の前後、何秒分の文字起こしを見せるか
 // ▲▲ 設定値 ▲▲ -----------------------------------------
 
@@ -310,7 +313,7 @@ function showStatus(status, hasSummary) {
 // ⑤ まとめマップを作る
 // ==================================================
 
-// まとめマップ全体を作り直す（中心の会議と、5本の枝）
+// まとめマップ全体を作り直す（上に概要、その下に中心の会議と、7本の枝）
 function showMap(data, hasSummary) {
     // 【処理1】前の地図を消す（開いていた場所は openKeys に覚えてあるので、作り直しても開いたまま）
     mapArea.innerHTML = "";
@@ -322,14 +325,66 @@ function showMap(data, hasSummary) {
     if (hasSummary === false) {
         waitText = "AI のまとめ待ち";
     }
+    // 要点の機能（2026/12/01）より前に作ったまとめには、概要・要点がない
+    let pointWaitText = waitText;
+    if (data.meeting.status === "summarizing") {
+        pointWaitText = "AI のまとめ待ち";
+    } else if (hasSummary === true && data.overview === null) {
+        pointWaitText = "「もう一度まとめる」で作れます";
+    }
 
-    // 【処理3】中心（会議）と、枝を入れるリストを作る
+    // 【処理3】概要（あれば、地図の上に出す）
+    if (data.overview !== null) {
+        mapArea.appendChild(makeOverview(data.overview));
+    }
+
+    // 【処理4】中心（会議）と、枝を入れるリストを作る
     const map = makeElement("div", "map", null);
     map.appendChild(makeRoot(data.meeting));
     const branchList = makeElement("ul", "map-list", null);
     map.appendChild(branchList);
 
-    // 【処理4】枝1：決定事項
+    // 【処理5】枝：大事な要点（すべての話題から、特に大事な要点だけを時刻の順に）
+    const mainPoints = [];
+    for (let i = 0; i < data.topics.length; i++) {
+        const topic = data.topics[i];
+        for (let j = 0; j < topic.points.length; j++) {
+            if (topic.points[j].is_main === true) {
+                mainPoints.push({ point: topic.points[j], topicTitle: splitBilingual(topic.title).ja });
+            }
+        }
+    }
+    mainPoints.sort(function (a, b) {
+        return a.point.elapsed_sec - b.point.elapsed_sec;
+    });
+    const mainBranch = makeBranch(branchList, "main", "大事な要点", "branch-main", mainPoints.length, pointWaitText);
+    for (let i = 0; i < mainPoints.length; i++) {
+        const point = mainPoints[i].point;
+        const text = splitBilingual(point.content);
+        const leaf = makeLeaf(mainBranch, "main", i, "branch-main");
+        leaf.button.appendChild(makeElement("span", "map-time", formatTime(point.elapsed_sec)));
+        leaf.button.appendChild(makeElement("span", "", shorten(text.ja, LABEL_CHARS)));
+        leaf.detail.appendChild(makeElement("div", "small text-muted mb-1", formatTime(point.elapsed_sec) + "　話題：" + mainPoints[i].topicTitle));
+        leaf.detail.appendChild(makeElement("div", "fw-bold", text.ja));
+        leaf.detail.appendChild(makeElement("div", "vi text-muted mt-1", text.vi));
+        addContext(leaf.detail, point.elapsed_sec, "main:" + i);
+    }
+    addMoreButton(mainBranch, "main");
+
+    // 【処理6】枝：話題ごとの要点（目次。話題を押すと、その話題の要点が全部出る）
+    const topicBranch = makeBranch(branchList, "topic", "話題ごとの要点", "branch-topic", data.topics.length, pointWaitText);
+    for (let i = 0; i < data.topics.length; i++) {
+        const topic = data.topics[i];
+        const title = splitBilingual(topic.title);
+        const leaf = makeLeaf(topicBranch, "topic", i, "branch-topic");
+        leaf.button.appendChild(makeElement("span", "map-time", formatTime(topic.start_sec) + "〜"));
+        leaf.button.appendChild(makeElement("span", "", shorten(title.ja, LABEL_CHARS) + " "));
+        leaf.button.appendChild(makeElement("span", "badge bg-light text-muted border", String(topic.points.length)));
+        fillTopicDetail(leaf.detail, topic, i);
+    }
+    addMoreButton(topicBranch, "topic");
+
+    // 【処理7】枝：決定事項
     const decisionBranch = makeBranch(branchList, "decision", "決定事項", "branch-decision", data.decisions.length, waitText);
     for (let i = 0; i < data.decisions.length; i++) {
         const text = splitBilingual(data.decisions[i]);
@@ -340,7 +395,7 @@ function showMap(data, hasSummary) {
     }
     addMoreButton(decisionBranch, "decision");
 
-    // 【処理5】枝2：TODO（自分の TODO を先に、黄色で）
+    // 【処理8】枝：TODO（自分の TODO を先に、黄色で）
     let mineCount = 0;
     for (let i = 0; i < data.todos.length; i++) {
         if (data.todos[i].is_mine === true) {
@@ -356,7 +411,7 @@ function showMap(data, hasSummary) {
     addTodoLeaves(todoBranch, data.todos, false);    // ほかの人の TODO
     addMoreButton(todoBranch, "todo");
 
-    // 【処理6】枝3：★を付けた発言（字幕から。AI のまとめを待たずに見られる）
+    // 【処理9】枝：★を付けた発言（字幕から。AI のまとめを待たずに見られる）
     const starBranch = makeBranch(branchList, "star", "★ 重要な発言", "branch-star", data.starred.length, "なし");
     for (let i = 0; i < data.starred.length; i++) {
         const row = data.starred[i];
@@ -370,7 +425,7 @@ function showMap(data, hasSummary) {
     }
     addMoreButton(starBranch, "star");
 
-    // 【処理7】枝4：×を付けた発言（単語カード：むずかしい言葉・意味・やさしい日本語）
+    // 【処理10】枝：×を付けた発言（単語カード：むずかしい言葉・意味・やさしい日本語）
     const unclearBranch = makeBranch(branchList, "unclear", "× わからなかった所", "branch-unclear", data.unclear.length, "なし");
     for (let i = 0; i < data.unclear.length; i++) {
         const row = data.unclear[i];
@@ -386,7 +441,7 @@ function showMap(data, hasSummary) {
     }
     addMoreButton(unclearBranch, "unclear");
 
-    // 【処理8】枝5：文字起こし（全文。長いので、押したときだけ）
+    // 【処理11】枝：文字起こし（全文。長いので、押したときだけ）
     let lineCount = 0;
     if (data.transcript !== null) {
         lineCount = transcriptLines.length;
@@ -399,6 +454,47 @@ function showMap(data, hasSummary) {
     }
 
     mapArea.appendChild(map);
+}
+
+// 概要のカード（地図の上に出す。日本語と、訳（ベトナム語））
+function makeOverview(overview) {
+    const text = splitBilingual(overview);
+    const box = makeElement("div", "overview-box", null);
+    box.appendChild(makeElement("div", "small text-muted mb-1", "概要（AI のまとめ）"));
+    box.appendChild(makeElement("div", "fw-bold", text.ja));
+    box.appendChild(makeElement("div", "vi text-muted mt-1", text.vi));
+    return box;
+}
+
+// 話題の、くわしい説明（話題名・時間・その話題の要点の一覧。要点ごとに「前後の会話」）
+function fillTopicDetail(detail, topic, topicIndex) {
+    // 【処理1】話題名（日本語・ベトナム語）と、話されていた時間
+    const title = splitBilingual(topic.title);
+    detail.appendChild(makeElement("div", "small text-muted mb-1",
+        formatTime(topic.start_sec) + "〜" + formatTime(topic.end_sec) + "　要点 " + topic.points.length + " 個"));
+    detail.appendChild(makeElement("div", "fw-bold", title.ja));
+    detail.appendChild(makeElement("div", "vi text-muted", title.vi));
+
+    // 【処理2】要点を1つずつ（特に大事な要点には「大事」のしるし）
+    for (let j = 0; j < topic.points.length; j++) {
+        const point = topic.points[j];
+        const text = splitBilingual(point.content);
+        let className = "point-row";
+        if (point.is_main === true) {
+            className = "point-row main";
+        }
+        const row = makeElement("div", className, null);
+        const head = makeElement("div", "", null);
+        head.appendChild(makeElement("span", "map-time", formatTime(point.elapsed_sec)));
+        if (point.is_main === true) {
+            head.appendChild(makeElement("span", "badge bg-warning text-dark me-1", "大事"));
+        }
+        head.appendChild(makeElement("span", "", text.ja));
+        row.appendChild(head);
+        row.appendChild(makeElement("div", "vi text-muted small", text.vi));
+        addContext(row, point.elapsed_sec, "topic:" + topicIndex + ":" + j);
+        detail.appendChild(row);
+    }
 }
 
 // 中心のノード（会議名・日時・長さ・録音・状態）
@@ -452,8 +548,12 @@ function makeLeaf(itemList, key, index, colorClass) {
     // 【処理1】項目の li（最初の FIRST_ITEMS 件だけ見せ、残りは「あと N 件」まで、かくしておく）
     //         何番目に並ぶかは、リストにもう入っている項目の数で決める（TODO は自分の分を先に並べるため）
     const position = itemList.children.length;
+    let firstCount = FIRST_ITEMS;
+    if (key === "topic") {
+        firstCount = FIRST_TOPICS;
+    }
     const li = makeElement("li", "", null);
-    if (position >= FIRST_ITEMS && openKeys.has("more:" + key) === false) {
+    if (position >= firstCount && openKeys.has("more:" + key) === false) {
         li.classList.add("d-none", "map-more-hidden");
     }
 

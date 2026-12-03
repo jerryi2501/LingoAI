@@ -5,7 +5,8 @@
     作成者:     nguyen dinh thai
     内容:       会議のまとめ画面（まとめマップ）と会議の一覧。画面の形だけ。動きは js/minutes.js
                 ・minutes.html?id=13 … 会議ID 13 のまとめを「線でつないだ地図（マップ）」で表示する
-                  中心（会議）→ 枝（決定事項・TODO・★・×・文字起こし）→ 項目 → くわしい説明 の順に、押したところだけ開く
+                  中心（会議）→ 枝（大事な要点・話題ごとの要点・決定事項・TODO・★・×・文字起こし）→ 項目 → くわしい説明 の順に、
+                  押したところだけ開く。地図の上には概要（2026/12/01 追加）
                 ・minutes.html       … 会議の一覧を表示する
 -->
 <html lang="ja">
@@ -53,6 +54,8 @@
 
     /* 枝のノード（色は枝ごと） */
     .map-branch { font-weight: 600; border-left-width: 6px; }
+    .branch-main     { border-left-color: #fd7e14; }
+    .branch-topic    { border-left-color: #6f42c1; }
     .branch-decision { border-left-color: #198754; }
     .branch-todo     { border-left-color: #0d6efd; }
     .branch-star     { border-left-color: #ffc107; }
@@ -76,6 +79,12 @@
     .context-box { background: #f8f9fa; border-radius: 8px; padding: 8px 10px; margin-top: 8px; font-size: 0.9em; }
     .context-box .near { background: #fff3cd; border-radius: 4px; }
     .transcript-box { max-height: 320px; overflow-y: auto; }
+
+    /* 概要（地図の上） */
+    .overview-box { background: #f5f0ff; border-left: 6px solid #6f42c1; border-radius: 10px; padding: 10px 14px; margin-bottom: 12px; }
+    /* 話題の中の要点（1つずつ点線で区切る。特に大事な要点はうすいオレンジ） */
+    .point-row { border-top: 1px dashed #dee2e6; padding: 8px 4px; margin-top: 6px; }
+    .point-row.main { background: #fff4e6; border-radius: 6px; }
 
     /* 画面がせまいとき（スマホ・小さいウィンドウ）：横の地図 → たての木 に切りかえる */
     @media (max-width: 991px) {

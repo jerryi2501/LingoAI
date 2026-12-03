@@ -12,10 +12,12 @@
                 ・get_meeting()       会議を1件読む
                 ・get_subtitles()     会議の字幕を全部読む
                 ・set_meeting_status() 会議の状態を変える
-                ・save_summary()      会議のまとめ（文字起こし・決定事項・TODO・×の解説）を保存する
+                ・save_summary()      会議のまとめ（文字起こし・概要・話題と要点・決定事項・TODO・×の解説）を保存する
                 ・get_meetings()      会議の一覧を読む（新しい順）
                 ・get_todos()         会議の TODO を読む
                 ・get_explanations()  ×を付けた字幕の解説を読む
+                ・get_topics()        会議の話題（目次）を読む
+                ・get_key_points()    会議の要点を読む
                 ・reset_unfinished_summaries()  「まとめ中」のまま止まった会議を「エラー」にする（サーバー起動時）
 """
 
@@ -325,7 +327,7 @@ def get_meeting(meeting_id):
         # 【処理2】SELECT 文を作って実行する
         sql = ""
         sql += "SELECT id, title, target_lang, my_name, status, started_at, ended_at, "
-        sql += "audio_path, transcript, decisions "
+        sql += "audio_path, transcript, decisions, overview "
         sql += "FROM meetings "
         sql += "WHERE id = %s"
         print(sql)
@@ -417,8 +419,8 @@ def set_meeting_status(meeting_id, status):
 
 
 # ==================================================
-# 会議のまとめを保存する（文字起こし・決定事項・TODO・×の解説）
-#   ・同じ会議のまとめを作り直すときのために、古い TODO と解説は先に消す
+# 会議のまとめを保存する（文字起こし・概要・話題と要点・決定事項・TODO・×の解説）
+#   ・同じ会議のまとめを作り直すときのために、古い TODO・解説・話題は先に消す（要点は話題と一緒に消える）
 #   ・全部保存できたときだけ確定する（途中で失敗したら、全部取り消す）
 #   引数:   meeting_id       会議ID
 #           result           AI が作ったまとめ（summary.py の SummaryResult）
@@ -445,6 +447,29 @@ def save_summary(meeting_id, result, unclear_row_nos):
         print(sql)
         cursor.execute(sql, (meeting_id,))
 
+        # 古い話題を消す（要点は ON DELETE CASCADE で一緒に消える）
+        sql = "DELETE FROM topics WHERE meeting_id = %s"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理2-2】話題を1件ずつ追加し、その話題の要点も追加する
+        #           話題ID は、INSERT したあとの cursor.lastrowid（自動採番された ID）で受け取る
+        topic_sql = ""
+        topic_sql += "INSERT INTO topics (meeting_id, title, start_sec, end_sec) "
+        topic_sql += "VALUES (%s, %s, %s, %s)"
+        point_sql = ""
+        point_sql += "INSERT INTO key_points (topic_id, elapsed_sec, content, is_main) "
+        point_sql += "VALUES (%s, %s, %s, %s)"
+        print(topic_sql + "　（" + str(len(result.topics)) + " 件）")
+        print(point_sql)
+        for i in range(len(result.topics)):
+            topic = result.topics[i]
+            cursor.execute(topic_sql, (meeting_id, topic.title[:255], topic.start_sec, topic.end_sec))
+            topic_id = cursor.lastrowid
+            for j in range(len(topic.points)):
+                point = topic.points[j]
+                cursor.execute(point_sql, (topic_id, point.elapsed_sec, point.content, point.is_main))
+
         # 【処理3】TODO を1件ずつ追加する（テーブルの桁数に合わせて切る）
         sql = ""
         sql += "INSERT INTO todos (meeting_id, content, assignee, due, is_mine) "
@@ -469,15 +494,15 @@ def save_summary(meeting_id, result, unclear_row_nos):
             meaning = item.meaning + "\n" + "やさしい日本語：" + item.easy_japanese
             cursor.execute(sql, (item.expression[:255], meaning, meeting_id, unclear_row_nos[i]))
 
-        # 【処理5】文字起こしと決定事項（リストを改行でつないで、1つの文字にする）を保存して、状態を done にする
+        # 【処理5】文字起こし・決定事項（リストを改行でつないで、1つの文字にする）・概要を保存して、状態を done にする
         transcript = "\n".join(result.transcript)
         decisions = "\n".join(result.decisions)
         sql = ""
         sql += "UPDATE meetings "
-        sql += "SET transcript = %s, decisions = %s, status = 'done' "
+        sql += "SET transcript = %s, decisions = %s, overview = %s, status = 'done' "
         sql += "WHERE id = %s"
         print(sql)
-        cursor.execute(sql, (transcript, decisions, meeting_id))
+        cursor.execute(sql, (transcript, decisions, result.overview, meeting_id))
 
         # 【処理6】正常終了ならコミット
         conn.commit()
@@ -586,6 +611,76 @@ def get_explanations(meeting_id):
         sql += "INNER JOIN subtitles s ON e.subtitle_id = s.id "
         sql += "WHERE s.meeting_id = %s "
         sql += "ORDER BY s.row_no"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理3】全部受け取って返す
+        return cursor.fetchall()
+
+    finally:
+        # 【処理4】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議の話題（目次）を読む（始まりの時刻の順）
+#   戻り値: 話題のリスト（1件は dict。例: topic["id"], topic["title"], topic["start_sec"]）
+# ==================================================
+def get_topics(meeting_id):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # 【処理2】SELECT 文を作って実行する
+        sql = ""
+        sql += "SELECT id, title, start_sec, end_sec "
+        sql += "FROM topics "
+        sql += "WHERE meeting_id = %s "
+        sql += "ORDER BY start_sec, id"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理3】全部受け取って返す
+        return cursor.fetchall()
+
+    finally:
+        # 【処理4】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議の要点を全部読む（時刻の順）
+#   ・要点表には話題ID しかないので、目次表と結合（JOIN）して、この会議の要点だけを読む
+#   戻り値: 要点のリスト（1件は dict。例: point["topic_id"], point["elapsed_sec"], point["content"]）
+# ==================================================
+def get_key_points(meeting_id):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor(dictionary=True)
+
+        # 【処理2】SELECT 文を作って実行する（要点表 k と 目次表 t を、話題ID で結合する）
+        sql = ""
+        sql += "SELECT k.topic_id, k.elapsed_sec, k.content, k.is_main "
+        sql += "FROM key_points k "
+        sql += "INNER JOIN topics t ON k.topic_id = t.id "
+        sql += "WHERE t.meeting_id = %s "
+        sql += "ORDER BY k.elapsed_sec, k.id"
         print(sql)
         cursor.execute(sql, (meeting_id,))
 

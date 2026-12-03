@@ -1,15 +1,28 @@
 """
     ファイル名: summary.py
     作成日:     2026/11/23
+    更新日:     2026/11/30  長い会議に対応（録音を10分ずつに分けて文字起こし → 文字起こしからまとめ）
+                2026/12/01  話題ごとの要点を追加（10分ずつ要点を出す → 全体を話題に分ける）
     作成者:     nguyen dinh thai
     内容:       会議の録音から、AI（Gemini）で「会議のまとめ」を作る（会議が終わったあと、裏で動く）
-                ・話者つきの文字起こし
-                ・決定事項と TODO（日本語 ／ ベトナム語）。★を付けた発言は必ず入れる
-                ・×を付けた発言の解説（ベトナム語の説明＋やさしい日本語）
+                手順1. 録音を10分ずつに分けて（ffmpeg）、1つずつ AI で文字起こしする（話者つき）
+                       録音が使えないときは、会議中の字幕を文字起こしの代わりにする
+                手順2. 文字起こしの10分ごとに、AI で要点を書き出す（1つ1つに、話された時刻を付ける）
+                手順3. 全体から、AI で次のものを作る
+                       ・概要、要点を話題ごとに分けた目次、特に大事な要点
+                       ・決定事項と TODO（日本語 ／ ベトナム語）。★を付けた発言が当たるときは先頭に★
+                       ・×を付けた発言の解説（ベトナム語の説明＋やさしい日本語）
+                ※ 2時間の会議の録音を1回で送ったら、AI が文字起こしを途中でやめてしまった（2026/11/30 の説明会）。
+                  10分ずつなら1回の量が少ないので、最後まで正確に書ける。要点も10分ずつ出すので、話の落ちが少ない
+                ※ 要点には必ず「話された時刻」を付ける → 画面で、元の発言（前後の会話）をすぐ確かめられる
 """
 
 # ▼▼ ライブラリの読み込み ▼▼ ---------------------------
 # Python に最初から入っているもの
+import os
+import shutil
+import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -25,7 +38,7 @@ from app.database import get_meeting, get_subtitles, save_summary, set_meeting_s
 
 
 # ▼▼ 設定値 ▼▼ -----------------------------------------
-# 使うモデル（上から順に試す。混んでいる（503）・時間切れのときは次のモデルへ）
+# 使うモデル（上から順に試す。混んでいる（503）・回数制限（429）・時間切れのときは次のモデルへ）
 #   2026/11 の実測（無料枠）で一番安定していた 3.6 を先頭にした
 #   （3.8・3.7 は 503 がよく出て、返事がないまま5分待たされることもあった）
 SUMMARY_MODELS = [
@@ -36,23 +49,51 @@ SUMMARY_MODELS = [
     "gemini-flash-latest",
     "gemini-flash-lite-latest",
 ]
-# 1つのモデルを待つ時間（ミリ秒）＝ 基本の2分 ＋ 会議1分につき4秒
-#   例：会議2分 → 約2分8秒、会議1時間 → 6分（長い会議ほど、AI が文字起こしを書く時間も長い）
-#   返事がないモデルを長く待たず、早めに次のモデルへ切り替えるため
-BASE_TIMEOUT_MS = 120000
-TIMEOUT_PER_MINUTE_MS = 4000
+# 録音を分ける長さ（秒）＝10分
+#   2時間の説明会の録音で実測：10分ずつなら12個とも最後まで文字起こしでき、1個 19〜50 秒だった
+PART_SEC = 600
+# 分けた録音の音質（1チャンネル・24kbps：声には十分で、10分で約1.8MB と小さい）
+PART_BITRATE = "24k"
+# 1つのモデルを待つ時間（ミリ秒）。返事がないモデルを長く待たず、早めに次のモデルへ切り替えるため
+#   文字起こし（10分の録音）：実測 19〜50 秒、遅いときで 138 秒 → 3分
+#   まとめ（文字だけ）：AI が書く量が少ない → 3分あれば十分
+#   要点（10分ぶんの文字）：文字だけなので短い → 2分
+TRANSCRIBE_TIMEOUT_MS = 180000
+SUMMARY_TIMEOUT_MS = 180000
+POINTS_TIMEOUT_MS = 120000
+# 10分ぶんの文字がこれ以上あるのに要点が0個なら、AI にもう一度聞く（話の落ちを防ぐ）
+MIN_PART_CHARS = 300
+# どのモデルも使えない（混雑 503 など）とき、待ってから全部のモデルを試し直す回数と、待つ秒数
+#   12/3 の夜中：flash-lite まで全部 503 の瞬間があり、すぐ聞き直しても同じだった（少し待つと使えた）
+GEMINI_ROUNDS = 3
+RETRY_WAIT_SEC = 15
+# 10分の文字起こし・要点の結果がおかしいとき（短すぎる・要点が0個）に、聞き直す回数
+#   （エラーのときは ask_gemini が待って試し直しているので、ここでは聞き直さない）
+TRANSCRIBE_TRIES = 2
+POINTS_TRIES = 2
+# 文字起こしが、同じ10分の会議中の字幕の文字数のこの割合より短ければ「途中で切れた」とみなす
+#   （ふつうは文字起こしのほうが字幕より長い。11/30 の説明会では 1.1〜1.4 倍）
+SHORT_RATIO = 0.5
+# 次の10分を文字起こしするとき、前の10分の最後の何行を参考に渡すか（話者の呼び方をそろえるため）
+CONTEXT_LINES = 5
 BACKEND_DIR = Path(__file__).parent.parent      # backend フォルダ（録音ファイルの場所の基準）
 
 # 言語コード → 言語名（プロンプトに書く）
 LANGUAGE_NAMES = {"vi": "ベトナム語", "ja": "日本語"}
+# どの話題にも入らなかった要点を入れる話題の名前（言語コードごと）
+OTHER_TOPIC_TITLES = {"vi": "その他の要点 ／ Các ý khác"}
 # ▲▲ 設定値 ▲▲ -----------------------------------------
 
 
-# backend/.env を読み込む（GEMINI_API_KEY が使えるようになる）
+# backend/.env を読み込む（GEMINI_API_KEY・FFMPEG_PATH が使えるようになる）
 load_dotenv()
 
 # Gemini と通信する係を作る
 client = genai.Client()
+
+# 最後にうまくいったモデル（文字起こしでは、次の10分をこのモデルから試す）
+#   AI が混んでいるとき、10分ごとに同じ「使えないモデル」を待たないため。会議ごとに None に戻す
+last_good_model = None
 
 
 # ▼▼ AI が返す JSON の形 ▼▼ ------------------------------
@@ -70,16 +111,61 @@ class UnclearItem(BaseModel):
     easy_japanese: str  # やさしい日本語での言い換え（別の項目にして、表示を毎回同じ形にする）
 
 
-class SummaryResult(BaseModel):
-    transcript: list[str]       # 話者つきの文字起こし（「[分:秒] 話者A: 発言」を1行ずつ）
+# 手順2で AI が返す答え（10分ぶんの要点）
+class PointItem(BaseModel):
+    time: str           # 話された時刻（mm:ss）
+    ja: str             # 要点（日本語）
+    translated: str     # 要点の訳（ベトナム語）
+
+
+class PartPoints(BaseModel):
+    points: list[PointItem]
+
+
+# 手順3で AI が返す答え（文字起こしと要点は手順1・2で作るので、番号で指すだけ → AI が書く量が少なく、速い）
+class TopicItem(BaseModel):
+    title_ja: str           # 話題の名前（日本語）
+    title_translated: str   # 話題の名前（ベトナム語）
+    point_nos: list[int]    # この話題に入る要点の番号
+
+
+class SummaryAnswer(BaseModel):
+    overview_ja: str            # 概要（日本語、2〜3文）
+    overview_translated: str    # 概要（ベトナム語）
+    topics: list[TopicItem]     # 話題ごとの目次
+    main_point_nos: list[int]   # 特に大事な要点の番号
     decisions: list[str]        # 決定事項（「日本語 ／ ベトナム語」を1件ずつ）
     todos: list[TodoItem]       # TODO
     unclear: list[UnclearItem]  # ×を付けた発言の解説
 # ▲▲ AI が返す JSON の形 ▲▲ ------------------------------
 
 
+# ▼▼ DB に保存するまとめの形 ▼▼ ---------------------------
+class PointResult(BaseModel):
+    elapsed_sec: int    # 話された時刻（会議の始めからの秒）
+    content: str        # 「日本語 ／ ベトナム語」
+    is_main: bool       # 特に大事な要点か
+
+
+class TopicResult(BaseModel):
+    title: str          # 「日本語 ／ ベトナム語」
+    start_sec: int      # 話題の最初の要点の時刻
+    end_sec: int        # 話題の最後の要点の時刻
+    points: list[PointResult]
+
+
+class SummaryResult(BaseModel):
+    transcript: list[str]       # 話者つきの文字起こし（「[分:秒] 話者A: 発言」を1行ずつ）
+    overview: str               # 概要（「日本語 ／ ベトナム語」）
+    topics: list[TopicResult]   # 話題ごとの要点
+    decisions: list[str]
+    todos: list[TodoItem]
+    unclear: list[UnclearItem]
+# ▲▲ DB に保存するまとめの形 ▲▲ ---------------------------
+
+
 # ==================================================
-# 秒を「分:秒」の文字にする（例：125 → "02:05"）
+# 秒を「分:秒」の文字にする（例：125 → "02:05"、7121 → "118:41"）
 # ==================================================
 def format_time(total_seconds):
     minutes = total_seconds // 60
@@ -88,13 +174,531 @@ def format_time(total_seconds):
 
 
 # ==================================================
-# AI へのお願い（プロンプト）を作る
-#   引数:   my_name      利用者の名前（なければ None）
-#           target_lang  訳す言語コード（例: "vi"）
-#           subtitles    字幕の行のリスト（★・× の行を探すため）
-#           has_audio    録音があるか（ないときは字幕から作る）
+# 行の先頭の「[分:秒]」を秒にする（例："[02:05] 話者A: …" → 125）
+#   「[時:分:秒]」の形にも対応する
+#   戻り値: 秒（[分:秒] で始まっていなければ None）
 # ==================================================
-def make_prompt(my_name, target_lang, subtitles, has_audio):
+def read_time(line):
+    # 【処理1】先頭が「[」で、「]」があるか調べる
+    end = line.find("]")
+    if line.startswith("[") is False or end == -1:
+        return None
+
+    # 【処理2】「:」で分けて、秒にする（数字でなければ None）
+    parts = line[1:end].split(":")
+    try:
+        if len(parts) == 2:
+            return int(parts[0]) * 60 + int(parts[1])
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+    except ValueError:
+        return None
+    return None
+
+
+# ==================================================
+# 「話者A: [00:17] 発言」のように時刻が行の途中にあるとき、先頭に移す（"[00:17] 話者A: 発言"）
+#   AI がたまにこの形で書くことがあり、そのままだと時刻を読めないため
+# ==================================================
+def move_time_to_front(line):
+    start = line.find("[")
+    # 先頭から12文字以内に「[」がなければ、そのまま返す
+    if start <= 0 or start > 12:
+        return line
+    # 「[」の前が「話者A:」のような話者名（「:」で終わる）でなければ、そのまま返す（文の途中の [ ] は動かさない）
+    speaker = line[:start].strip()
+    if speaker.endswith(":") is False and speaker.endswith("：") is False:
+        return line
+    sec = read_time(line[start:])
+    if sec is None:
+        return line
+    end = line.find("]", start)
+    return line[start:end + 1] + " " + speaker + " " + line[end + 1:].strip()
+
+
+# ==================================================
+# 日本語の文字と文字の間の空白を消す（例："思っ て いただけれ ば" → "思っていただければ"）
+#   軽いモデルは、単語ごとに空白を入れて書くことがあるため（英語の単語の間の空白は残す）
+# ==================================================
+def remove_spaces(text):
+    result = ""
+    for i in range(len(text)):
+        char = text[i]
+        # 前と後ろが両方とも英数字・記号（ASCII）以外の文字なら、この空白は使わない
+        if char == " " and i > 0 and i < len(text) - 1:
+            if ord(text[i - 1]) > 127 and ord(text[i + 1]) > 127:
+                continue
+        result = result + char
+    return result
+
+
+# ==================================================
+# 会議中の字幕を、文字起こしと同じ形の行にする
+#   （録音が使えないとき、または文字起こしに失敗した10分の代わりに使う）
+#   引数:   subtitles  字幕の行のリスト
+#           start_sec  この秒から（含む）
+#           end_sec    この秒まで（含まない。None なら最後まで）
+#   戻り値: 「[分:秒] 相手: 発言」の行のリスト
+# ==================================================
+def subtitles_to_lines(subtitles, start_sec, end_sec):
+    lines = []
+    for i in range(len(subtitles)):
+        row = subtitles[i]
+        # 【処理1】時間の範囲の外の行は使わない
+        if row["elapsed_sec"] < start_sec:
+            continue
+        if end_sec is not None and row["elapsed_sec"] >= end_sec:
+            continue
+        # 【処理2】話者を「自分」「相手」にして、1行にする
+        speaker = "相手"
+        if row["speaker"] == "self":
+            speaker = "自分"
+        lines.append("[" + format_time(row["elapsed_sec"]) + "] " + speaker + ": " + row["original_text"])
+    return lines
+
+
+# ==================================================
+# ffmpeg（録音を分けるソフト）の場所を探す
+#   .env の FFMPEG_PATH に書いてあればそれを使い、なければ PATH から探す
+#   戻り値: ffmpeg の場所（見つからなければ None）
+# ==================================================
+def find_ffmpeg():
+    path = os.getenv("FFMPEG_PATH")
+    if path is not None and path != "":
+        found = shutil.which(path)
+        if found is not None:
+            return found
+    return shutil.which("ffmpeg")
+
+
+# ==================================================
+# 録音を10分ずつのファイルに分ける（ffmpeg を使う）
+#   引数:   ffmpeg      ffmpeg の場所
+#           audio_file  録音ファイル（webm）
+#           work_dir    分けたファイルを置くフォルダ
+#   戻り値: 分けたファイルのリスト（時間の順）
+# ==================================================
+def split_audio(ffmpeg, audio_file, work_dir):
+    # 【処理1】ffmpeg に渡すコマンドを作る
+    #   -ac 1 -c:a libopus -b:a 24k ：1チャンネルの小さい音声にする
+    #   -f segment -segment_time 600：600 秒（10分）ごとに別のファイルにする
+    #   -reset_timestamps 1         ：どのファイルも 0 秒から始める
+    command = [
+        ffmpeg, "-hide_banner", "-loglevel", "error",
+        "-i", str(audio_file),
+        "-ac", "1", "-c:a", "libopus", "-b:a", PART_BITRATE,
+        "-f", "segment", "-segment_time", str(PART_SEC), "-reset_timestamps", "1",
+        str(work_dir / "part_%03d.ogg"),
+    ]
+
+    # 【処理2】実行する（失敗したらエラーになる）
+    subprocess.run(command, check=True, capture_output=True)
+
+    # 【処理3】できたファイルを名前の順（＝時間の順）に並べて返す
+    return sorted(work_dir.glob("part_*.ogg"))
+
+
+# ==================================================
+# Gemini に聞く（モデルを上から順に試す）
+#   引数:   contents    AI に送るもの（録音・プロンプト）
+#           timeout_ms  1つのモデルを待つ時間（ミリ秒）
+#           schema      答えの JSON の形（文字のまま受け取るときは None）
+#           first_model 最初に試すモデル（None なら SUMMARY_MODELS の順）
+#   戻り値: schema の形の答え（schema が None なら文字）
+# ==================================================
+def ask_gemini(contents, timeout_ms, schema, first_model):
+    # 関数の外の変数 last_good_model を書きかえるための宣言
+    global last_good_model
+
+    # 【処理1】設定を作る
+    #   automatic_function_calling：ツール（関数呼び出し）は使わない（余計な注意メッセージが出なくなる）
+    #   http_options：待つ時間は timeout_ms まで、失敗しても同じモデルでやり直さない（すぐ次のモデルへ）
+    config = types.GenerateContentConfig(
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        http_options=types.HttpOptions(timeout=timeout_ms, retry_options=types.HttpRetryOptions(attempts=1)),
+    )
+    # JSON で答えてほしいときは、答えの形も渡す
+    if schema is not None:
+        config.response_mime_type = "application/json"
+        config.response_schema = schema
+
+    # 【処理2】試す順番を決める（first_model があれば先頭にして、残りは SUMMARY_MODELS の順）
+    models = []
+    if first_model is not None:
+        models.append(first_model)
+    for i in range(len(SUMMARY_MODELS)):
+        if SUMMARY_MODELS[i] != first_model:
+            models.append(SUMMARY_MODELS[i])
+
+    # 【処理3】モデルを1つずつ試す（失敗したら次のモデル）
+    #         全部だめなら少し待って、もう一度全部を試す（混雑は少し待つと直ることが多い）
+    last_error = None
+    for round_no in range(GEMINI_ROUNDS):
+        for i in range(len(models)):
+            model = models[i]
+            try:
+                start = time.perf_counter()
+                response = client.models.generate_content(model=model, contents=contents, config=config)
+                seconds = time.perf_counter() - start
+                # 返事が空なら失敗とみなして、次のモデルへ
+                if response.text is None or response.text.strip() == "":
+                    raise ValueError("返事が空でした")
+                print("まとめ：" + model + " で作成（" + str(round(seconds, 1)) + " 秒）")
+                last_good_model = model
+                if schema is None:
+                    return response.text
+                # 答えの JSON を schema の形に変換して返す
+                return schema.model_validate_json(response.text)
+            except Exception as error:
+                print("まとめ：" + model + " は使えません（" + str(error)[:80] + "）")
+                last_error = error
+        # 最後の回でなければ、待ってからもう一度（1回目は15秒、2回目は30秒）
+        if round_no < GEMINI_ROUNDS - 1:
+            wait_sec = RETRY_WAIT_SEC * (round_no + 1)
+            print("まとめ：どのモデルも使えないので、" + str(wait_sec) + " 秒待ってもう一度試します")
+            time.sleep(wait_sec)
+
+    # 【処理4】何回試しても全部のモデルがだめなら、エラーにする
+    raise last_error
+
+
+# ==================================================
+# 10分の録音1つを文字起こしする
+#   引数:   part_file       分けた録音ファイル
+#           offset_sec      この録音が、会議の始めから何秒目か
+#           previous_lines  前の10分の最後の数行（話者の呼び方をそろえるため。最初は空のリスト）
+#   戻り値: 「[分:秒] 話者: 発言」の行のリスト（時刻は会議の始めからに直したもの）
+#   ※ 利用者の名前はプロンプトに書かない（書いたら、軽いモデルが説明会の発表者まで利用者の名前にしてしまった）
+# ==================================================
+def transcribe_part(part_file, offset_sec, previous_lines):
+    # 【処理1】プロンプトを作る
+    prompt = ""
+    prompt += "添付の音声は、日本語の会議の録音の一部（約10分）です。発言をそのまま正確に文字起こししてください。\n"
+    prompt += "・要約しない。「えー」「あの」などの言いよどみは書かなくてよい。単語の間に空白を入れない。\n"
+    prompt += "・金額・人数・日付などの数字は、聞こえた通りに算用数字で書く（例：84億7700万円、3万人、2026年）。\n"
+    prompt += "・1〜2文ごとに改行し、1行を「[分:秒] 話者A: 発言」の形にする。[分:秒] はこの音声の始めからの時刻。\n"
+    prompt += "・話者は 話者A・話者B… とする（音声の中で名前を名乗った人は、その名前でもよい）。\n"
+    prompt += "・話している人がいなければ「（発言なし）」とだけ書く。\n"
+    if len(previous_lines) > 0:
+        prompt += "\n参考：前の部分の最後の発言（話者の呼び方を同じにするため。ここは書き直さない）\n"
+        for i in range(len(previous_lines)):
+            prompt += previous_lines[i] + "\n"
+
+    # 【処理2】録音とプロンプトを送って、文字起こししてもらう（10分で約1.8MB なので、そのまま送れる）
+    #         前の10分でうまくいったモデルから試す
+    audio = types.Part.from_bytes(data=part_file.read_bytes(), mime_type="audio/ogg")
+    text = ask_gemini([audio, prompt], TRANSCRIBE_TIMEOUT_MS, None, last_good_model)
+
+    # 【処理3】1行ずつ見て、時刻を「会議の始めから」に直す
+    #   例：2つ目の10分（offset_sec = 600）の "[01:05]" → 会議の "[11:05]"
+    lines = []
+    raw_lines = text.split("\n")
+    for i in range(len(raw_lines)):
+        line = move_time_to_front(remove_spaces(raw_lines[i].strip()))
+        # 空の行・「（発言なし）」・``` は使わない
+        if line == "" or line == "（発言なし）" or line.startswith("```"):
+            continue
+        sec = read_time(line)
+        if sec is not None:
+            line = "[" + format_time(offset_sec + sec) + "]" + line[line.find("]") + 1:]
+        lines.append(line)
+    return lines
+
+
+# ==================================================
+# 手順1：会議の文字起こしを作る
+#   録音があれば、10分ずつに分けて AI で文字起こしする
+#   録音が使えない（録音なし・ファイルがない・ffmpeg がない・分けられない）ときは、会議中の字幕を使う
+#   戻り値: （文字起こしの行のリスト, 録音から作ったか）
+# ==================================================
+def make_transcript(audio_path, subtitles):
+    # 【処理1】録音が使えるか調べる（使えなければ字幕を使う）
+    if audio_path is None:
+        print("まとめ：録音がないので、会議中の字幕から作ります")
+        return subtitles_to_lines(subtitles, 0, None), False
+    audio_file = BACKEND_DIR / audio_path
+    if audio_file.exists() is False:
+        print("まとめ：録音ファイルが見つからないので、会議中の字幕から作ります（" + audio_path + "）")
+        return subtitles_to_lines(subtitles, 0, None), False
+    ffmpeg = find_ffmpeg()
+    if ffmpeg is None:
+        print("まとめ：ffmpeg が見つからないので、会議中の字幕から作ります（.env の FFMPEG_PATH を確認してください）")
+        return subtitles_to_lines(subtitles, 0, None), False
+
+    # 【処理2】録音を10分ずつに分ける（一時フォルダに置いて、最後にフォルダごと消す）
+    work_dir = Path(tempfile.mkdtemp(prefix="lingoai_"))
+    try:
+        try:
+            parts = split_audio(ffmpeg, audio_file, work_dir)
+        except Exception as error:
+            print("まとめ：録音を分けられなかったので、会議中の字幕から作ります（" + str(error)[:80] + "）")
+            return subtitles_to_lines(subtitles, 0, None), False
+        print("まとめ：録音を " + str(len(parts)) + " 個に分けました（10分ずつ）")
+
+        # 【処理3】1つずつ順番に文字起こしする（同時に送ると、無料枠の回数制限（429）にかかりやすい）
+        lines = []
+        for i in range(len(parts)):
+            offset_sec = i * PART_SEC
+            print("まとめ：文字起こし " + str(i + 1) + "/" + str(len(parts)) + "（" + format_time(offset_sec) + "〜）")
+
+            # 前の10分の最後の数行を、時刻を外して参考にする
+            previous_lines = []
+            first = len(lines) - CONTEXT_LINES
+            if first < 0:
+                first = 0
+            for j in range(first, len(lines)):
+                previous_line = lines[j]
+                if read_time(previous_line) is not None:
+                    previous_line = previous_line[previous_line.find("]") + 1:].strip()
+                previous_lines.append(previous_line)
+
+            # この10分の会議中の字幕（文字起こしの長さの確認と、うまくいかなかったときの代わりに使う）
+            subtitle_lines = subtitles_to_lines(subtitles, offset_sec, offset_sec + PART_SEC)
+            min_chars = count_chars(subtitle_lines) * SHORT_RATIO
+
+            # 文字起こしする（字幕と比べて短すぎるときは、もう一度だけ聞く）
+            #   ※ AI が混んでいると、エラーを出さずに途中で書くのをやめることがある（11/30 の説明会で 10分ぶんが 505文字）
+            part_lines = None
+            for attempt in range(TRANSCRIBE_TRIES):
+                try:
+                    result_lines = transcribe_part(parts[i], offset_sec, previous_lines)
+                except Exception as error:
+                    # ask_gemini が待って試し直してもだめだったので、これ以上は聞かない
+                    print("まとめ：文字起こしに失敗しました（" + str(error)[:80] + "）")
+                    break
+                # 前の結果より長ければ、こちらを使う
+                if part_lines is None or count_chars(result_lines) > count_chars(part_lines):
+                    part_lines = result_lines
+                if count_chars(part_lines) >= min_chars:
+                    break
+                print("まとめ：文字起こしが字幕より短すぎます（" + str(count_chars(part_lines)) + " 文字／字幕 "
+                      + str(count_chars(subtitle_lines)) + " 文字）")
+
+            # どうしてもうまくいかなかった10分は、その時間の字幕で代わりにする（全部を失敗にしない）
+            if part_lines is None or count_chars(part_lines) < min_chars:
+                print("まとめ：この10分は会議中の字幕で代わりにします")
+                part_lines = ["[" + format_time(offset_sec) + "] ※この10分は文字起こしがうまくできなかったため、会議中の字幕です"]
+                part_lines.extend(subtitle_lines)
+            lines.extend(part_lines)
+        return lines, True
+
+    finally:
+        # 【処理4】分けたファイルを、フォルダごと消す
+        shutil.rmtree(work_dir, ignore_errors=True)
+
+
+# ==================================================
+# 行のリストの文字数を数える
+# ==================================================
+def count_chars(lines):
+    total = 0
+    for i in range(len(lines)):
+        total = total + len(lines[i])
+    return total
+
+
+# ==================================================
+# 文字起こしの行を、時刻で10分ずつのかたまりに分ける
+#   （[分:秒] がない行は、前の行と同じかたまりに入れる）
+#   戻り値: かたまりのリスト（1つは {"start_sec": 600, "lines": [...]}）
+# ==================================================
+def group_lines(transcript_lines):
+    groups = []
+    current = None
+    for i in range(len(transcript_lines)):
+        line = transcript_lines[i]
+        # 【処理1】この行が入るかたまりの始まり（秒）を決める（例：11:05 → 600）
+        sec = read_time(line)
+        if sec is not None:
+            start_sec = (sec // PART_SEC) * PART_SEC
+        elif current is not None:
+            start_sec = current["start_sec"]
+        else:
+            start_sec = 0
+        # 【処理2】今のかたまりと違えば、新しいかたまりを作る
+        if current is None or current["start_sec"] != start_sec:
+            current = {"start_sec": start_sec, "lines": []}
+            groups.append(current)
+        current["lines"].append(line)
+    return groups
+
+
+# ==================================================
+# 手順2：10分ぶんの文字起こしから、要点を書き出す
+#   引数:   start_sec   このかたまりの始まり（秒）
+#           part_lines  このかたまりの文字起こしの行
+#           subtitles   字幕の行のリスト（この10分に★を付けた発言を探すため）
+#           language    訳す言語の名前（例: "ベトナム語"）
+#   戻り値: 要点のリスト（1つは {"sec": 739, "ja": "…", "translated": "…"}）
+# ==================================================
+def make_part_points(start_sec, part_lines, subtitles, language):
+    end_sec = start_sec + PART_SEC
+
+    # 【処理1】この10分の間に★を付けた発言を集める（必ず要点に入れてもらう）
+    star_lines = ""
+    for i in range(len(subtitles)):
+        row = subtitles[i]
+        if row["is_important"] == 1 and row["elapsed_sec"] >= start_sec and row["elapsed_sec"] < end_sec:
+            star_lines += "- " + format_time(row["elapsed_sec"]) + "ごろ：「" + row["original_text"] + "」\n"
+
+    # 【処理2】プロンプトを作る
+    text = "\n".join(part_lines)
+    prompt = ""
+    prompt += "下は日本語の会議の文字起こしの一部（" + format_time(start_sec) + "〜" + format_time(end_sec) + "）です。\n"
+    prompt += "[分:秒] は会議の始めからの時刻です。利用者は" + language + "を話す人です。\n"
+    prompt += "利用者があとで確認したい情報を、要点として書き出してください。\n"
+    prompt += "・具体的に書く：数字・金額・日付・期間・人数・名前・条件・手順・理由は、文字起こしの通りに残す。\n"
+    prompt += "・1つの要点は1つの事柄（日本語で1〜2文）。あいさつ・言いよどみ・同じ話のくり返しは入れない。\n"
+    prompt += "・話し言葉をそのまま写さず、短くわかりやすい書き言葉にする（例：「〜とかね」「えっと」は消す。文の終わりは「〜です。」「〜ます。」にそろえる）。\n"
+    prompt += "・中身のある話は、短くても落とさない。会議の始めの「今日の内容・流れ」や自己紹介の中の事実も要点にする。\n"
+    prompt += "・time はその内容が話された行の [分:秒]（mm:ss の形）、ja は日本語、translated は" + language + "訳。\n"
+    if star_lines != "":
+        prompt += "・利用者が★（重要）を付けた次の発言は、必ず要点に入れる。\n"
+        prompt += star_lines
+    prompt += "・文字起こしにないことは書かない。中身のある話がなければ、空のリストにする。\n"
+    prompt += "\n文字起こし：\n" + text + "\n"
+
+    # 【処理3】AI に聞く（前の10分でうまくいったモデルから試す）
+    #         失敗したとき・文字が十分あるのに要点が0個のときは、もう一度だけ聞く
+    answer = None
+    last_error = None
+    for attempt in range(POINTS_TRIES):
+        try:
+            result = ask_gemini([prompt], POINTS_TIMEOUT_MS, PartPoints, last_good_model)
+        except Exception as error:
+            # ask_gemini が待って試し直してもだめだったので、これ以上は聞かない
+            print("まとめ：要点を作れませんでした（" + str(error)[:80] + "）")
+            last_error = error
+            break
+        if answer is None or len(result.points) > len(answer.points):
+            answer = result
+        if len(answer.points) > 0 or len(text) < MIN_PART_CHARS:
+            break
+        print("まとめ：要点が0個だったので、もう一度聞きます")
+    if answer is None:
+        raise last_error
+
+    # 【処理4】時刻を秒にする（おかしな時刻は、10分の始まりにしておく）
+    points = []
+    for i in range(len(answer.points)):
+        item = answer.points[i]
+        time_text = item.time.replace("[", "").replace("]", "").strip()
+        sec = read_time("[" + time_text + "]")
+        if sec is None or sec < start_sec - 30 or sec > end_sec + 30:
+            sec = start_sec
+        points.append({"sec": sec, "ja": item.ja.strip(), "translated": item.translated.strip()})
+    return points
+
+
+# ==================================================
+# 手順2：文字起こし全体を10分ずつに分けて、要点を書き出す
+#   戻り値: 要点のリスト（時間の順。あとで 1, 2, 3… の番号で指す）
+# ==================================================
+def make_all_points(transcript_lines, subtitles, language):
+    groups = group_lines(transcript_lines)
+    all_points = []
+    for i in range(len(groups)):
+        group = groups[i]
+        print("まとめ：要点 " + str(i + 1) + "/" + str(len(groups)) + "（" + format_time(group["start_sec"]) + "〜）")
+        try:
+            points = make_part_points(group["start_sec"], group["lines"], subtitles, language)
+        except Exception as error:
+            # どのモデルでも失敗した10分は、要点なしで先へ進む（全部を失敗にしない。文字起こしには残っている）
+            print("まとめ：この10分の要点は作れませんでした（" + str(error)[:80] + "）")
+            points = []
+        all_points.extend(points)
+    return all_points
+
+
+# ==================================================
+# 並べかえ用：話題・要点の時刻を返す
+# ==================================================
+def topic_start(topic):
+    return topic.start_sec
+
+
+def point_sec(point):
+    return point.elapsed_sec
+
+
+# ==================================================
+# 話題を1つ作る（要点を時間の順に並べ、始まりと終わりの時刻を決める）
+# ==================================================
+def make_topic(title, points):
+    points.sort(key=point_sec)
+    return TopicResult(title=title, start_sec=points[0].elapsed_sec, end_sec=points[-1].elapsed_sec, points=points)
+
+
+# ==================================================
+# 手順3の AI の答え（話題に入る要点の番号）から、話題ごとの要点を組み立てる
+#   ・どの話題にも入らなかった要点は「その他の要点」に入れる（要点を1つも落とさない）
+#   引数:   answer       手順3の AI の答え
+#           all_points   手順2の要点のリスト
+#           target_lang  訳す言語コード（例: "vi"）
+#   戻り値: 話題のリスト（時間の順）
+# ==================================================
+def build_topics(answer, all_points, target_lang):
+    # 【処理1】要点ごとに「もう話題に入ったか」「特に大事か」を記録するリストを作る
+    used = []
+    is_main = []
+    for i in range(len(all_points)):
+        used.append(False)
+        is_main.append(False)
+    for i in range(len(answer.main_point_nos)):
+        no = answer.main_point_nos[i]
+        if no >= 1 and no <= len(all_points):
+            is_main[no - 1] = True
+
+    # 【処理2】話題ごとに、番号で指された要点を入れる（ない番号・2回目の番号は使わない）
+    topics = []
+    for i in range(len(answer.topics)):
+        topic = answer.topics[i]
+        points = []
+        for j in range(len(topic.point_nos)):
+            no = topic.point_nos[j]
+            if no < 1 or no > len(all_points) or used[no - 1] is True:
+                continue
+            used[no - 1] = True
+            points.append(make_point_result(all_points[no - 1], is_main[no - 1]))
+        if len(points) > 0:
+            topics.append(make_topic(join_bilingual(topic.title_ja, topic.title_translated), points))
+
+    # 【処理3】どの話題にも入らなかった要点を「その他の要点」にまとめる
+    others = []
+    for i in range(len(all_points)):
+        if used[i] is False:
+            others.append(make_point_result(all_points[i], is_main[i]))
+    if len(others) > 0:
+        print("まとめ：話題に入らなかった要点が " + str(len(others)) + " 個あったので「その他」に入れます")
+        topics.append(make_topic(OTHER_TOPIC_TITLES.get(target_lang, "その他の要点"), others))
+
+    # 【処理4】話題を、始まりの時刻の順に並べる
+    topics.sort(key=topic_start)
+    return topics
+
+
+# 要点1つを、DB に保存する形にする
+def make_point_result(point, main):
+    return PointResult(elapsed_sec=point["sec"], content=join_bilingual(point["ja"], point["translated"]), is_main=main)
+
+
+# 「日本語 ／ 訳」の形にする（訳が空なら日本語だけ）
+def join_bilingual(ja, translated):
+    if translated.strip() == "":
+        return ja.strip()
+    return ja.strip() + " ／ " + translated.strip()
+
+
+# ==================================================
+# 手順3の AI へのお願い（プロンプト）を作る
+#   引数:   my_name           利用者の名前（なければ None）
+#           target_lang       訳す言語コード（例: "vi"）
+#           subtitles         字幕の行のリスト（★・× の行を探すため）
+#           transcript_lines  手順1の文字起こし
+#           from_audio        文字起こしが録音から作ったものか（False なら会議中の字幕）
+#           all_points        手順2の要点のリスト（1, 2, 3… の番号を付けて渡す）
+# ==================================================
+def make_prompt(my_name, target_lang, subtitles, transcript_lines, from_audio, all_points):
     # 【処理1】言語名と利用者の名前を決める
     language = LANGUAGE_NAMES.get(target_lang, target_lang)
     if my_name is None:
@@ -119,117 +723,45 @@ def make_prompt(my_name, target_lang, subtitles, has_audio):
 
     # 【処理3】プロンプトを組み立てる
     prompt = ""
-    if has_audio is True:
-        prompt += "添付の音声は、日本語の会議の録音です。\n"
+    if from_audio is True:
+        prompt += "下の「文字起こし」は、日本語の会議の録音を AI が文字起こししたものです。\n"
     else:
-        prompt += "録音がないため、下の「会議中の字幕」（自動の文字起こしで、誤りがあることがある）から作ってください。\n"
+        prompt += "下の「文字起こし」は、日本語の会議中の自動字幕です（聞き間違いがあることがある）。\n"
+    prompt += "下の「要点の一覧」は、その文字起こしを10分ずつ要約したものです（番号つき）。\n"
     prompt += "利用者は「" + my_name + "」さんで、" + language + "を話す人です。次の内容を JSON で作ってください。\n"
     prompt += "\n"
-    prompt += "1. transcript：すべての発言を正確に書き起こし、1行ずつリストにする。1行は「[分:秒] 話者A: 発言」の形。\n"
-    prompt += "   [分:秒] は録音の始めからの時刻。1行は1〜2文まで（長い発言は文ごとに行を分ける）。\n"
-    prompt += "   金額・日付・時刻などの数字は数字で正確に書く。名前がわかる話者は名前を使う。\n"
-    prompt += "2. decisions：会議で決まったこと。1件ずつ「日本語 ／ " + language + "訳」の形で書く。\n"
-    prompt += "3. todos：やること。content は「日本語 ／ " + language + "訳」、assignee は担当者（わからなければ空の文字）、\n"
+    prompt += "1. overview_ja / overview_translated：何の会議で、何がわかったか・何が決まったかを2〜3文で（" + language + "訳も）。\n"
+    prompt += "2. topics：要点の一覧を、会議の流れにそって話題ごとに分ける（目安 5〜10個）。\n"
+    prompt += "   1つの話題は長くても20分くらい・要点15個くらいまで（長い話は、中身ごとに小さな話題に分ける）。\n"
+    prompt += "   title_ja / title_translated は話題の短い名前（例：会社概要、見積もりの金額、次回までの作業）、\n"
+    prompt += "   point_nos はその話題に入る要点の番号。すべての番号を、どれか1つの話題に入れる。\n"
+    prompt += "3. main_point_nos：特に大事な要点の番号を5〜12個（会議に出ていない人が、これだけ読めば内容がわかるように）。\n"
+    prompt += "4. decisions：会議で決まったこと。1件ずつ「日本語 ／ " + language + "訳」の形で書く。\n"
+    prompt += "5. todos：やること。content は「日本語 ／ " + language + "訳」、assignee は担当者（わからなければ空の文字）、\n"
     prompt += "   due は期限を話された言い方のまま（なければ空の文字）、is_mine は担当者が利用者本人なら true。\n"
-    prompt += "4. 利用者が会議中に★（重要）を付けた発言は、必ず decisions か todos のどちらかに入れ、その項目の先頭に「★」を付ける。\n"
+    prompt += "6. 利用者が会議中に★（重要）を付けた発言（下の一覧）のうち、決まったこと・やることに当たるものは、\n"
+    prompt += "   必ず decisions か todos に入れ、その項目の先頭に「★」を付ける。\n"
+    prompt += "   説明や感想など、決まったこと・やることではない発言は、無理に入れない（★の一覧は、まとめ画面に別に表示される）。\n"
     prompt += star_lines
-    prompt += "5. unclear：利用者が会議中に×（わからない）を付けた発言の解説。下の一覧と同じ順番・同じ件数で作る。\n"
+    prompt += "7. unclear：利用者が会議中に×（わからない）を付けた発言の解説。下の一覧と同じ順番・同じ件数で作る。\n"
     prompt += "   expression はわからなかったと思われる表現を原文から短く抜き出す、\n"
     prompt += "   meaning は" + language + "での意味の説明だけ、easy_japanese はやさしい日本語での言い換えだけを書く。\n"
     prompt += unclear_lines
     prompt += "\n"
-    prompt += "注意：★・× の原文は会議中の自動字幕なので、誤りがあることがある。録音の同じ時刻の発言を正しいものとする。\n"
-    prompt += "音声（または字幕）にない内容は書かない。決定事項や TODO がなければ空のリストにする。\n"
+    prompt += "注意：★・× の原文は会議中の自動字幕なので、誤りがあることがある。文字起こしの同じ時刻の発言を正しいものとする。\n"
+    prompt += "文字起こしにない内容は書かない。決定事項や TODO がなければ空のリストにする。\n"
 
-    # 【処理4】録音がないときは、字幕を全部つける
-    if has_audio is False:
-        prompt += "\n会議中の字幕：\n"
-        for i in range(len(subtitles)):
-            row = subtitles[i]
-            speaker = "相手"
-            if row["speaker"] == "self":
-                speaker = "自分"
-            prompt += format_time(row["elapsed_sec"]) + " " + speaker + "：" + row["original_text"] + "\n"
+    # 【処理4】要点の一覧（番号つき）と、文字起こしを全部つける
+    prompt += "\n要点の一覧：\n"
+    if len(all_points) == 0:
+        prompt += "（なし）\n"
+    for i in range(len(all_points)):
+        point = all_points[i]
+        prompt += str(i + 1) + ". [" + format_time(point["sec"]) + "] " + point["ja"] + "\n"
+    prompt += "\n文字起こし：\n"
+    for i in range(len(transcript_lines)):
+        prompt += transcript_lines[i] + "\n"
     return prompt
-
-
-# ==================================================
-# 1つのモデルを待つ時間（ミリ秒）を、会議の長さから決める
-#   引数:   meeting  会議の情報（started_at・ended_at を使う）
-# ==================================================
-def decide_timeout(meeting):
-    # 【処理1】会議の長さ（分）を計算する（終了日時がなければ 0 分として扱う）
-    meeting_minutes = 0
-    if meeting["started_at"] is not None and meeting["ended_at"] is not None:
-        meeting_minutes = (meeting["ended_at"] - meeting["started_at"]).total_seconds() / 60
-
-    # 【処理2】基本の2分 ＋ 会議1分につき4秒
-    return BASE_TIMEOUT_MS + int(meeting_minutes * TIMEOUT_PER_MINUTE_MS)
-
-
-# ==================================================
-# Gemini に聞く（モデルを上から順に試す）
-#   引数:   contents    AI に送るもの（録音・プロンプト）
-#           timeout_ms  1つのモデルを待つ時間（ミリ秒）
-#   戻り値: SummaryResult（AI が作ったまとめ）
-# ==================================================
-def ask_gemini(contents, timeout_ms):
-    # 【処理1】答えの形（JSON）と、待つ時間を決める
-    #   response_schema：SummaryResult の形で答えてもらう
-    #   automatic_function_calling：ツール（関数呼び出し）は使わない（余計な注意メッセージが出なくなる）
-    #   http_options：待つ時間は timeout_ms まで、失敗しても同じモデルでやり直さない（すぐ次のモデルへ）
-    config = types.GenerateContentConfig(
-        response_mime_type="application/json",
-        response_schema=SummaryResult,
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        http_options=types.HttpOptions(timeout=timeout_ms, retry_options=types.HttpRetryOptions(attempts=1)),
-    )
-
-    # 【処理2】モデルを1つずつ試す（失敗したら次のモデル）
-    last_error = None
-    for i in range(len(SUMMARY_MODELS)):
-        model = SUMMARY_MODELS[i]
-        try:
-            start = time.perf_counter()
-            response = client.models.generate_content(model=model, contents=contents, config=config)
-            seconds = time.perf_counter() - start
-            print("まとめ：" + model + " で作成（" + str(round(seconds, 1)) + " 秒）")
-            # 答えの JSON を SummaryResult に変換して返す
-            return SummaryResult.model_validate_json(response.text)
-        except Exception as error:
-            print("まとめ：" + model + " は使えません（" + str(error)[:80] + "）")
-            last_error = error
-
-    # 【処理3】全部のモデルがだめなら、エラーにする
-    raise last_error
-
-
-# ==================================================
-# 録音（または字幕）から、まとめを作る（DB は使わない部分）
-#   引数:   audio_path  録音ファイルの場所（なければ None）
-#           timeout_ms  1つのモデルを待つ時間（ミリ秒）
-#   戻り値: SummaryResult
-# ==================================================
-def summarize(audio_path, my_name, target_lang, subtitles, timeout_ms):
-    # 【処理1】録音がなければ、字幕から作る
-    if audio_path is None:
-        prompt = make_prompt(my_name, target_lang, subtitles, False)
-        return ask_gemini([prompt], timeout_ms)
-
-    # 【処理2】録音ファイルを Gemini にアップロードする（長い会議でも送れるように Files API を使う）
-    uploaded = client.files.upload(file=str(BACKEND_DIR / audio_path), config={"mime_type": "audio/webm"})
-    try:
-        # 【処理3】Gemini 側の準備ができるまで待つ
-        while uploaded.state is not None and uploaded.state.name == "PROCESSING":
-            time.sleep(2)
-            uploaded = client.files.get(name=uploaded.name)
-
-        # 【処理4】録音とプロンプトを送って、まとめを作ってもらう
-        prompt = make_prompt(my_name, target_lang, subtitles, True)
-        return ask_gemini([uploaded, prompt], timeout_ms)
-    finally:
-        # 【処理5】アップロードした録音は、使い終わったら消す
-        client.files.delete(name=uploaded.name)
 
 
 # ==================================================
@@ -237,10 +769,16 @@ def summarize(audio_path, my_name, target_lang, subtitles, timeout_ms):
 #   引数:   meeting_id  会議ID
 # ==================================================
 def make_summary(meeting_id):
+    # 関数の外の変数 last_good_model を書きかえるための宣言
+    global last_good_model
+
     try:
-        # 【処理1】会議と字幕を DB から読む
+        # 【処理1】会議と字幕を DB から読む（モデルの記憶は、会議ごとに消す）
+        last_good_model = None
         meeting = get_meeting(meeting_id)
         subtitles = get_subtitles(meeting_id)
+        start = time.perf_counter()
+        print("まとめ：会議ID " + str(meeting_id) + " を作ります")
 
         # 【処理2】×を付けた行の行番号を、順番に集める（AI の解説と、この順番で組み合わせる）
         unclear_row_nos = []
@@ -248,18 +786,35 @@ def make_summary(meeting_id):
             if subtitles[i]["is_unclear"] == 1:
                 unclear_row_nos.append(subtitles[i]["row_no"])
 
-        # 【処理3】1つのモデルを待つ時間を、会議の長さから決める
-        timeout_ms = decide_timeout(meeting)
-        print("まとめ：会議ID " + str(meeting_id) + " を作ります（1つのモデルを最大 " + str(timeout_ms // 1000) + " 秒待つ）")
+        # 【処理3】手順1：文字起こしを作る
+        transcript_lines, from_audio = make_transcript(meeting["audio_path"], subtitles)
+        print("まとめ：文字起こしができました（" + str(len(transcript_lines)) + " 行）")
 
-        # 【処理4】まとめを作る
-        result = summarize(meeting["audio_path"], meeting["my_name"], meeting["target_lang"], subtitles, timeout_ms)
+        # 【処理4】手順2：10分ずつ、要点を書き出す
+        language = LANGUAGE_NAMES.get(meeting["target_lang"], meeting["target_lang"])
+        all_points = make_all_points(transcript_lines, subtitles, language)
+        print("まとめ：要点ができました（" + str(len(all_points)) + " 個）")
 
-        # 【処理5】DB に保存する（状態は done になる）
+        # 【処理5】手順3：全体から、概要・話題・大事な要点・決定事項・TODO・×の解説を作る
+        #         （まとめは考える量が多いので、いつもの順番（3.6 から）で試す）
+        prompt = make_prompt(meeting["my_name"], meeting["target_lang"], subtitles, transcript_lines, from_audio, all_points)
+        answer = ask_gemini([prompt], SUMMARY_TIMEOUT_MS, SummaryAnswer, None)
+
+        # 【処理6】文字起こし・要点・AI の答えを1つにして、DB に保存する（状態は done になる）
+        result = SummaryResult(
+            transcript=transcript_lines,
+            overview=join_bilingual(answer.overview_ja, answer.overview_translated),
+            topics=build_topics(answer, all_points, meeting["target_lang"]),
+            decisions=answer.decisions,
+            todos=answer.todos,
+            unclear=answer.unclear,
+        )
         save_summary(meeting_id, result, unclear_row_nos)
-        print("まとめ：会議ID " + str(meeting_id) + " のまとめを保存しました")
+        seconds = time.perf_counter() - start
+        print("まとめ：会議ID " + str(meeting_id) + " のまとめを保存しました（話題 " + str(len(result.topics))
+              + " 個、全部で " + str(round(seconds)) + " 秒）")
 
     except Exception as error:
-        # 【処理6】失敗したら、状態を error にする（あとで、もう一度作れる）
+        # 【処理7】失敗したら、状態を error にする（あとで、もう一度作れる）
         print("まとめ：会議ID " + str(meeting_id) + " のまとめに失敗しました：" + str(error))
         set_meeting_status(meeting_id, "error")
