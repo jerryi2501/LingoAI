@@ -9,6 +9,7 @@
                 （1つの接続は約10分で切れるため、再開ハンドルを使って次の接続に切り替える）
                 ④ 画面の操作（「会議を開始」「会議を終了」「自分」ボタン）
                 ⑤ ★×（★＝重要、×＝わからない。あとで見直す・会議のまとめに使う）
+                   ×を付けた字幕は、AI がすぐに解説する（むずかしい言葉・やさしい日本語・発言の意味）
                 ⑥ 名前の通知（相手の字幕に自分の名前が出たら、黄色にして音で知らせる）
                 ⑦ 保存（会議を登録し、字幕・★× を30秒ごとと会議の終わりにサーバーへ送る）
                    会議の終わりに「まとめを見る」ボタンを出す（まとめ画面 minutes.html を開く）
@@ -41,6 +42,7 @@ const unknownButton = doc.querySelector("#unknownBtn");
 const importantCountText = doc.querySelector("#importantCount");
 const xCountText = doc.querySelector("#xCount");
 const markList = doc.querySelector("#markList");
+const explainArea = doc.querySelector("#explainArea");
 // ▲▲ 画面の部品を取得 ▲▲ -------------------------------
 
 // ▼▼ 設定値 ▼▼ -----------------------------------------
@@ -55,6 +57,9 @@ const RESEND_CHUNKS = 20;      // 接続を切り替えるとき、直前の20�
 const FOLLOW_MARGIN = 40;      // 字幕欄の一番下からこの距離（px）以内なら、新しい字幕に合わせて自動でスクロールする
 const JUST_STARTED_MS = 2000;  // 「今の重要」「今のわからない」を押したとき、字幕が出てからこの時間（ミリ秒）以内なら、1つ前の字幕にも印を付ける
 const LIST_CHARS = 40;         // ×の一覧に表示する原文の文字数
+const EXPLAIN_WAIT_MS = 5000;  // ×を押した字幕がまだ途中のとき、文が終わるまで待つ時間（ミリ秒）の上限
+const EXPLAIN_BEFORE_ROWS = 3; // ×の解説のために、前の字幕を何行 AI に渡すか（意味を考える参考）
+const EXPLAIN_GUIDE = "字幕の「×」を押すと、AI がその発言をここですぐに解説します。";
 const SAVE_INTERVAL_MS = 30000; // 字幕を保存する間隔（ミリ秒）＝30秒。ブラウザが止まっても、なくなるのは最大30秒分
 const RECORD_TYPE = "audio/webm;codecs=opus";   // 録音の形式（Chrome が録音できる形式。Gemini も読める）
 const RECORD_BITS = 32000;     // 録音の音質（1秒あたり32000ビット＝話し声には十分。1時間で約14MB）
@@ -526,6 +531,7 @@ function addOriginal(channel, text) {
         }
         channel.originalLine.textContent = channel.originalLine.textContent + pieces[i];
         channel.row.changed = true;         // 次の保存で送る
+        channel.row.lastTextTime = now;     // この行に最後に文字が増えた時刻
         // 【処理2】文の終わりで終わったか、原文が届いた時刻を覚えておく
         channel.sentenceEnded = isSentenceEnd(pieces[i]);
         channel.lastOriginalTime = now;
@@ -578,11 +584,14 @@ function createRow(channel) {
         no: rows.length + 1,            // 会議の中で何番目の行か
         channel: channel,               // 話した人（自分／相手）
         startTime: now,                 // 行ができた時刻
+        lastTextTime: now,              // 最後に原文が増えた時刻（まだ話の途中かを調べるため）
         elapsedSec: Math.floor((now - meetingStartTime) / 1000),   // 会議の開始から何秒後か
         important: false,               // ★（重要）が付いているか
         unclear: false,                 // ×（わからない）が付いているか
         starButton: null,               // ★ ボタン
         xButton: null,                  // × ボタン（相手の字幕だけ）
+        explainState: "none",           // ×の解説の状態（none＝まだ、loading＝作成中、done＝できた、error＝失敗）
+        explanation: null,              // ×の解説（AI の答え）
         called: false,                  // 自分の名前が呼ばれたか
         changed: true,                  // 前の保存のあとに変わったか（true の行だけをサーバーに送る）
         prevRow: channel.row,           // 同じ人の1つ前の行
@@ -856,6 +865,12 @@ function setUnclear(row, value) {
 
     // 【処理3】一覧を作り直す
     updateMarkList();
+
+    // 【処理4】×を付けたとき、まだ解説がなければ AI に頼む（作成中・作成ずみなら、もう一度は頼まない）
+    if (value === true && (row.explainState === "none" || row.explainState === "error")) {
+        explainRow(row);
+    }
+    updateExplainArea();
 }
 
 // ★・×を付けた字幕の一覧と件数を、作り直す
@@ -898,6 +913,148 @@ function updateMarkList() {
     // 【処理3】件数を表示する
     importantCountText.textContent = importantCount;
     xCountText.textContent = unclearCount;
+}
+
+// ×を付けた字幕を、AI に解説してもらう
+async function explainRow(row) {
+    const id = meetingId;       // 途中で次の会議が始まってもまちがえないように、今の会議IDを覚えておく
+    row.explainState = "loading";
+    updateExplainArea();
+
+    // 【処理1】字幕がまだ途中なら、文が終わるまで少し待つ（途中の文だけだと、正しく解説できないため）
+    const waitStart = Date.now();
+    while (isStillWriting(row) === true && Date.now() - waitStart < EXPLAIN_WAIT_MS) {
+        await waitMs(200);
+    }
+
+    // 【処理2】待っている間に×が消されたら、AI には頼まない（無料枠の回数をむだにしない）
+    if (row.unclear === false) {
+        row.explainState = "none";
+        return;
+    }
+
+    try {
+        // 【処理3】先に字幕を保存する（解説は、保存した字幕につなげて保存するため）
+        while (saving === true) {
+            await waitMs(200);
+        }
+        await saveSubtitles();
+        // 待っている間に次の会議が始まっていたら、やめる
+        if (id !== meetingId) {
+            return;
+        }
+
+        // 【処理4】バックエンドに頼む（AI の返事は、ふつう2〜5秒）
+        const response = await fetch("/api/explain", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+                meeting_id: id,
+                row_no: row.no,
+                target_language: langSelect.value,
+                original_text: row.originalLine.textContent.trim(),
+                before_text: getBeforeText(row),
+            }),
+        });
+        if (response.ok === false) {
+            throw new Error("×の解説を作れませんでした（" + response.status + "）");
+        }
+
+        // 【処理5】答えを覚えておく
+        row.explanation = await response.json();
+        row.explainState = "done";
+    } catch (error) {
+        row.explainState = "error";
+        writeLog(formatTime(row.elapsedSec) + " " + error.message);
+    }
+    updateExplainArea();
+}
+
+// この行に、まだ文字が増えそうか（いちばん新しい行で、原文が届いたばかりなら true）
+function isStillWriting(row) {
+    if (row.channel.row !== row) {
+        return false;       // もう次の行が始まっている
+    }
+    return Date.now() - row.lastTextTime < PAUSE_MS;
+}
+
+// この行の前の字幕を、「相手：…」の形で数行つなげる（AI が意味を考えるための参考）
+function getBeforeText(row) {
+    let text = "";
+    let start = row.no - 1 - EXPLAIN_BEFORE_ROWS;   // row.no は1から、rows は0から数える
+    if (start < 0) {
+        start = 0;
+    }
+    for (let i = start; i < row.no - 1; i++) {
+        text = text + rows[i].channel.name + "：" + rows[i].originalLine.textContent.trim() + "\n";
+    }
+    return text;
+}
+
+// 「×の解説」の欄を作り直す（×が付いている字幕だけ。新しいものが上）
+//   AI の答えは textContent で入れる（HTML として動かないようにするため）
+function updateExplainArea() {
+    explainArea.innerHTML = "";
+    for (let i = rows.length - 1; i >= 0; i--) {
+        if (rows[i].unclear === true) {
+            explainArea.appendChild(createExplainCard(rows[i]));
+        }
+    }
+    // ×が1つもないときは、使い方を表示する
+    if (explainArea.children.length === 0) {
+        addTextLine(explainArea, "text-muted small", EXPLAIN_GUIDE);
+    }
+}
+
+// ×の解説のカードを1枚作る
+function createExplainCard(row) {
+    const card = doc.createElement("div");
+    card.className = "bg-white border rounded p-2 mb-2";
+
+    // 【処理1】時刻（押すと、その字幕の場所へ移動する）
+    const timeButton = doc.createElement("button");
+    timeButton.type = "button";
+    timeButton.className = "btn btn-sm btn-link p-0";
+    timeButton.textContent = formatTime(row.elapsedSec);
+    timeButton.onclick = function () {
+        row.element.scrollIntoView({ block: "center" });
+    };
+    card.appendChild(timeButton);
+
+    // 【処理2】作成中
+    if (row.explainState === "loading") {
+        addTextLine(card, "text-muted small", "AI が調べています…");
+    }
+
+    // 【処理3】失敗：「もう一度」ボタンを出す
+    if (row.explainState === "error") {
+        addTextLine(card, "text-danger small", "AI が混んでいて、解説を作れませんでした。");
+        const retryButton = doc.createElement("button");
+        retryButton.type = "button";
+        retryButton.className = "btn btn-sm btn-outline-secondary mt-1";
+        retryButton.textContent = "もう一度";
+        retryButton.onclick = function () {
+            explainRow(row);
+        };
+        card.appendChild(retryButton);
+    }
+
+    // 【処理4】できた：言葉 → 意味 → やさしい日本語 → 発言全体の意味
+    if (row.explainState === "done") {
+        addTextLine(card, "fw-bold text-danger", row.explanation.expression);
+        addTextLine(card, "", row.explanation.meaning);
+        addTextLine(card, "small", "やさしい日本語：" + row.explanation.easy_japanese);
+        addTextLine(card, "small border-top mt-1 pt-1", "この発言の意味：" + row.explanation.sentence_meaning);
+    }
+    return card;
+}
+
+// 文字を1行追加する（box：入れる場所、className：見た目）
+function addTextLine(box, className, text) {
+    const line = doc.createElement("div");
+    line.className = className;
+    line.textContent = text;
+    box.appendChild(line);
 }
 
 // いちばん新しい相手の字幕に印を付ける（type："important"＝★、"unclear"＝×）
@@ -1159,6 +1316,7 @@ function clearSubtitles() {
     selfChannel.row = null;
     otherChannel.row = null;
     updateMarkList();               // ★×の一覧と件数も 0 に戻す
+    updateExplainArea();            // ×の解説も空にする
     saveStatusText.textContent = "";
     minutesLink.classList.add("d-none");    // 前の会議の「まとめを見る」ボタンをかくす
 }
@@ -1272,3 +1430,8 @@ async function uploadAudio(id, blob) {
         writeLog("録音を保存できませんでした" + error.message);
     }
 }
+
+// ==================================================
+// 画面を開いたとき：「×の解説」の欄に、使い方を表示しておく
+// ==================================================
+updateExplainArea();

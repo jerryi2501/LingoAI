@@ -124,10 +124,18 @@
 
       <!-- ▼ 会議の一覧（URL に id がないとき） ▼ -->
       <section id="listSection" class="d-none">
-        <h2 class="h5 mb-3">会議の一覧</h2>
+        <div class="d-flex justify-content-between align-items-center mb-3">
+          <h2 class="h5 m-0">会議の一覧</h2>
+          <!-- 左のチェックで選んだ会議を、まとめて削除する（押すと確認が出る） -->
+          <div>
+            <span id="deleteStatus" class="text-muted small me-2"></span>
+            <button id="deleteBtn" class="btn btn-sm btn-outline-danger" disabled>選んだ会議を削除（0件）</button>
+          </div>
+        </div>
         <table class="table table-hover align-middle bg-white">
           <thead class="table-light">
             <tr>
+              <th style="width: 40px;"></th>
               <th style="width: 70px;">ID</th>
               <th>会議名</th>
               <th style="width: 180px;">日時</th>

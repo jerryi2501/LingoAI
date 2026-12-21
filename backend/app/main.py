@@ -8,32 +8,36 @@
                 ・POST /api/live-token  ブラウザ用の一時トークンを発行する（再開ハンドルにも対応）
                 ・POST /api/meetings                 会議を開始する（会議IDを返す）
                 ・POST /api/meetings/{id}/subtitles  字幕をまとめて保存する
+                ・POST /api/explain                  ×を付けた発言を、AI がすぐに解説する（会議中）
                 ・POST /api/meetings/{id}/end        会議を終了して、まとめ作りを始める（裏で動く）
                 ・POST /api/meetings/{id}/summary    まとめを作り直す（失敗したときなど）
                 ・POST /api/meetings/{id}/audio      会議の録音ファイルを受け取って保存する
                 ・GET  /api/meetings                 会議の一覧を返す
                 ・GET  /api/meetings/{id}            会議のまとめ（概要・話題ごとの要点・決定事項・TODO・★・×の解説・文字起こし）を返す
+                ・DELETE /api/meetings/{id}          会議を削除する（字幕・録音・まとめが全部消える）
                 ・/static/〜            テスト画面（HTML・JS）を表示する
                 ・起動したとき：まとめの途中で止まった会議を「エラー」にする（作り直せるように）
 """
 
 # ▼▼ ライブラリの読み込み ▼▼ ---------------------------
 # Python に最初から入っているもの
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
 # あとからインストールしたもの
-from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 # 自分で作ったもの
 from app.database import (
-    create_meeting, end_meeting, get_explanations, get_key_points, get_meeting, get_meetings, get_subtitles,
-    get_todos, get_topics, reset_unfinished_summaries, save_audio_path, save_subtitles, set_meeting_status,
+    create_meeting, delete_meeting, end_meeting, get_explanations, get_key_points, get_meeting, get_meetings, get_subtitles,
+    get_todos, get_topics, reset_unfinished_summaries, save_audio_path, save_explanation, save_subtitles,
+    set_meeting_status,
 )
 from app.live_token import create_live_token
-from app.summary import make_summary
+from app.summary import explain_unclear, make_summary
 # ▲▲ ライブラリの読み込み ▲▲ ---------------------------
 
 
@@ -49,6 +53,9 @@ STATIC_DIR = Path(__file__).parent.parent / "static"
 
 # 会議の録音ファイルを置くフォルダ（backend/recordings。Git には入れない）
 RECORDINGS_DIR = Path(__file__).parent.parent / "recordings"
+
+# 今動いている「まとめ作り」のスレッド（サーバーを止めるとき、途中のものがあるか調べるため）
+summary_threads = []
 # ▲▲ 設定値 ▲▲ -----------------------------------------
 
 
@@ -69,6 +76,14 @@ async def lifespan(app):
     # 【処理2】ここでサーバーが動き始める
     yield
 
+    # 【処理3】止めるとき：まとめの途中なら、作り直し方を知らせる
+    count = 0
+    for i in range(len(summary_threads)):
+        if summary_threads[i].is_alive() is True:
+            count = count + 1
+    if count > 0:
+        print("終了：まとめの途中の会議が " + str(count) + " 件あります。次に起動したら、まとめ画面の「もう一度まとめる」を押してください")
+
 
 # アプリ本体を作る（uvicorn はこの「app」という名前の変数を探して起動する）
 app = FastAPI(title="LingoAI API", lifespan=lifespan)
@@ -83,6 +98,20 @@ def is_supported_language(code):
         if language["code"] == code:
             return True
     return False
+
+
+# ==================================================
+# 共通：まとめ作りを、裏の仕事として始める
+#   ・別のスレッドで動かすので、返事はすぐ返せる（まとめは1分〜10分以上かかる）
+#   ・daemon=True：サーバーを止めたとき（Ctrl+C）、まとめの終わりを待たずにすぐ止まる
+#     （前は FastAPI の BackgroundTasks を使っていたが、まとめの途中で止めると長いエラーが出て、
+#       まとめが終わるまでサーバーが止まらなかった）
+#   ・途中で止まったまとめは、次に起動したときに「エラー」にして、作り直せるようにする（lifespan の【処理1】）
+# ==================================================
+def start_summary(meeting_id):
+    thread = threading.Thread(target=make_summary, args=(meeting_id,), daemon=True)
+    summary_threads.append(thread)
+    thread.start()
 
 
 # ==================================================
@@ -194,13 +223,53 @@ def save_meeting_subtitles(meeting_id: int, body: SubtitlesRequest):
 
 
 # ==================================================
+# POST /api/explain
+# ×を付けた発言を、AI がすぐに解説する（会議中に×を押したとき呼ばれる）
+#   ・会議が登録されていないとき（meeting_id が None）でも、解説は返す（保存だけしない）
+# ==================================================
+
+# POST で受け取る JSON の形
+class ExplainRequest(BaseModel):
+    meeting_id: int | None = None   # 会議ID（登録できなかったときは None）
+    row_no: int                     # 会議の中で何番目の行か
+    target_language: str            # 解説の言語コード
+    original_text: str              # ×を付けた発言（原文）
+    before_text: str = ""           # その前の発言（意味を考えるための参考）
+
+
+@app.post("/api/explain")
+def explain(body: ExplainRequest):
+    # 【処理1】対応していない言語・空の発言なら 400 エラーを返す
+    if is_supported_language(body.target_language) is False:
+        raise HTTPException(status_code=400, detail="対応していない言語です")
+    if body.original_text.strip() == "":
+        raise HTTPException(status_code=400, detail="発言がまだありません")
+
+    # 【処理2】AI に解説してもらう（どのモデルも使えないときは 503 エラーを返す）
+    try:
+        item = explain_unclear(body.target_language, body.original_text, body.before_text)
+    except Exception:
+        raise HTTPException(status_code=503, detail="AI が混んでいます。少し待ってから、もう一度押してください")
+
+    # 【処理3】DB に保存する（保存に失敗しても、解説は画面に返す）
+    if body.meeting_id is not None:
+        try:
+            count = save_explanation(body.meeting_id, body.row_no, item)
+            if count == 0:
+                print("×の解説：字幕がまだ保存されていないため、解説を保存できませんでした")
+        except Exception as error:
+            print("×の解説：保存できませんでした（" + str(error) + "）")
+    return item
+
+
+# ==================================================
 # POST /api/meetings/{meeting_id}/end
 # 会議を終了して、まとめ作りを始める
-#   ・まとめは1〜2分かかるので「裏の仕事（BackgroundTasks）」にする
-#     → 返事はすぐ返し、まとめは返事のあとで作る（状態：summarizing → done ／ error）
+#   ・まとめは1分〜10分以上かかるので「裏の仕事」にする（start_summary）
+#     → 返事はすぐ返し、まとめは裏で作る（状態：summarizing → done ／ error）
 # ==================================================
 @app.post("/api/meetings/{meeting_id}/end")
-def finish_meeting(meeting_id: int, background_tasks: BackgroundTasks):
+def finish_meeting(meeting_id: int):
     # 【処理1】会議を終了にする（状態は summarizing＝まとめ中）
     count = end_meeting(meeting_id)
 
@@ -208,8 +277,8 @@ def finish_meeting(meeting_id: int, background_tasks: BackgroundTasks):
     if count == 0:
         raise HTTPException(status_code=404, detail="会議が見つかりません")
 
-    # 【処理3】まとめ作りを、裏の仕事として予約する
-    background_tasks.add_task(make_summary, meeting_id)
+    # 【処理3】まとめ作りを、裏の仕事として始める
+    start_summary(meeting_id)
     return {"status": "summarizing"}
 
 
@@ -218,7 +287,7 @@ def finish_meeting(meeting_id: int, background_tasks: BackgroundTasks):
 # まとめを作り直す（AI が混んでいて失敗したとき・作り直したいとき）
 # ==================================================
 @app.post("/api/meetings/{meeting_id}/summary")
-def remake_summary(meeting_id: int, background_tasks: BackgroundTasks):
+def remake_summary(meeting_id: int):
     # 【処理1】状態を summarizing（まとめ中）にする
     count = set_meeting_status(meeting_id, "summarizing")
 
@@ -226,8 +295,8 @@ def remake_summary(meeting_id: int, background_tasks: BackgroundTasks):
     if count == 0:
         raise HTTPException(status_code=404, detail="会議が見つかりません")
 
-    # 【処理3】まとめ作りを、裏の仕事として予約する
-    background_tasks.add_task(make_summary, meeting_id)
+    # 【処理3】まとめ作りを、裏の仕事として始める
+    start_summary(meeting_id)
     return {"status": "summarizing"}
 
 
@@ -391,6 +460,36 @@ def get_meeting_summary(meeting_id: int):
         "unclear": unclear,
         "transcript": meeting["transcript"],
     }
+
+
+# ==================================================
+# DELETE /api/meetings/{meeting_id}
+# 会議を削除する（字幕・録音ファイル・まとめが全部消える。元には戻せない）
+# ==================================================
+@app.delete("/api/meetings/{meeting_id}")
+def remove_meeting(meeting_id: int):
+    # 【処理1】会議を読む。なければ 404 エラーを返す
+    meeting = get_meeting(meeting_id)
+    if meeting is None:
+        raise HTTPException(status_code=404, detail="会議が見つかりません")
+
+    # 【処理2】まとめを作っている途中なら、消さない（409＝今の状態ではできない）
+    if meeting["status"] == "summarizing":
+        raise HTTPException(status_code=409, detail="まとめを作っている途中なので、削除できません")
+
+    # 【処理3】先に録音ファイルを消す（人の声が入っているので、必ず消えたことを確かめる）
+    #         消せないときは、DB は消さずに 500 エラーを返す（あとでもう一度削除できる）
+    #         missing_ok=True：録音がない会議でもエラーにしない
+    file_path = RECORDINGS_DIR / ("meeting_" + str(meeting_id) + ".webm")
+    try:
+        file_path.unlink(missing_ok=True)
+    except OSError as error:
+        print("削除：録音ファイルを消せませんでした（" + str(error) + "）")
+        raise HTTPException(status_code=500, detail="録音ファイルを消せませんでした")
+
+    # 【処理4】DB から、会議・字幕・まとめを消す
+    delete_meeting(meeting_id)
+    return {"deleted": meeting_id}
 
 
 # ==================================================

@@ -3,6 +3,7 @@
     作成日:     2026/11/23
     更新日:     2026/11/30  長い会議に対応（録音を10分ずつに分けて文字起こし → 文字起こしからまとめ）
                 2026/12/01  話題ごとの要点を追加（10分ずつ要点を出す → 全体を話題に分ける）
+                2026/12/22  会議中の×の解説を追加（×を押したら、その発言をすぐに解説する）
     作成者:     nguyen dinh thai
     内容:       会議の録音から、AI（Gemini）で「会議のまとめ」を作る（会議が終わったあと、裏で動く）
                 手順1. 録音を10分ずつに分けて（ffmpeg）、1つずつ AI で文字起こしする（話者つき）
@@ -15,6 +16,8 @@
                 ※ 2時間の会議の録音を1回で送ったら、AI が文字起こしを途中でやめてしまった（2026/11/30 の説明会）。
                   10分ずつなら1回の量が少ないので、最後まで正確に書ける。要点も10分ずつ出すので、話の落ちが少ない
                 ※ 要点には必ず「話された時刻」を付ける → 画面で、元の発言（前後の会話）をすぐ確かめられる
+                会議中の×の解説（explain_unclear）：×が押された発言だけを、軽いモデルですぐに解説する
+                ※ 会議中は字幕しかないので速さを優先し、会議のあとに録音から作り直した解説に置きかえる
 """
 
 # ▼▼ ライブラリの読み込み ▼▼ ---------------------------
@@ -33,7 +36,9 @@ from google.genai import types
 from pydantic import BaseModel
 
 # 自分で作ったもの
-from app.database import get_meeting, get_subtitles, save_summary, set_meeting_status
+from app.database import (
+    get_explanations, get_meeting, get_subtitles, save_explanation, save_summary, set_meeting_status,
+)
 # ▲▲ ライブラリの読み込み ▲▲ ---------------------------
 
 
@@ -48,25 +53,29 @@ SUMMARY_MODELS = [
     "gemini-3.5-flash",
     "gemini-flash-latest",
     "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",    # 予備：flash-lite-latest だけが一瞬混んでいるとき、すぐこちらで作れる
 ]
 # 録音を分ける長さ（秒）＝10分
 #   2時間の説明会の録音で実測：10分ずつなら12個とも最後まで文字起こしでき、1個 19〜50 秒だった
 PART_SEC = 600
 # 分けた録音の音質（1チャンネル・24kbps：声には十分で、10分で約1.8MB と小さい）
 PART_BITRATE = "24k"
-# 1つのモデルを待つ時間（ミリ秒）。返事がないモデルを長く待たず、早めに次のモデルへ切り替えるため
-#   文字起こし（10分の録音）：実測 19〜50 秒、遅いときで 138 秒 → 3分
-#   まとめ（文字だけ）：AI が書く量が少ない → 3分あれば十分
-#   要点（10分ぶんの文字）：文字だけなので短い → 2分
-TRANSCRIBE_TIMEOUT_MS = 180000
-SUMMARY_TIMEOUT_MS = 180000
-POINTS_TIMEOUT_MS = 120000
+# 1つのモデルを待つ時間（ミリ秒）＝ 45秒 ＋ 録音1秒につき0.2秒（ただし、下の上限まで）
+#   例：1分半の会議 → 約1分、10分の録音 → 2分45秒
+#   前はいつも3分待っていたので、1分半の会議でも、返事のないモデル1つのために3分かかった（12/22 の実測：190秒のうち180秒）
+#   実測：10分の録音の文字起こしは 19〜50 秒（遅いときで 138 秒）、1分半の録音は 14〜51 秒
+WAIT_BASE_MS = 45000
+WAIT_PER_SEC_MS = 200
+TRANSCRIBE_TIMEOUT_MS = 180000  # 上限：文字起こし
+SUMMARY_TIMEOUT_MS = 180000     # 上限：全体のまとめ
+POINTS_TIMEOUT_MS = 120000      # 上限：10分ごとの要点（文字だけなので短い）
 # 10分ぶんの文字がこれ以上あるのに要点が0個なら、AI にもう一度聞く（話の落ちを防ぐ）
 MIN_PART_CHARS = 300
-# どのモデルも使えない（混雑 503 など）とき、待ってから全部のモデルを試し直す回数と、待つ秒数
+# どのモデルも使えない（混雑 503 など）とき、待ってから全部のモデルを試し直す回数と、待つ秒数（5秒 → 10秒 → 15秒）
 #   12/3 の夜中：flash-lite まで全部 503 の瞬間があり、すぐ聞き直しても同じだった（少し待つと使えた）
-GEMINI_ROUNDS = 3
-RETRY_WAIT_SEC = 15
+#   12/22：軽いモデルの混雑は数秒で直ることが多かったので、待つ時間を短くした（前は 15秒 → 30秒）
+GEMINI_ROUNDS = 4
+RETRY_WAIT_SEC = 5
 # 10分の文字起こし・要点の結果がおかしいとき（短すぎる・要点が0個）に、聞き直す回数
 #   （エラーのときは ask_gemini が待って試し直しているので、ここでは聞き直さない）
 TRANSCRIBE_TRIES = 2
@@ -74,6 +83,22 @@ POINTS_TRIES = 2
 # 文字起こしが、同じ10分の会議中の字幕の文字数のこの割合より短ければ「途中で切れた」とみなす
 #   （ふつうは文字起こしのほうが字幕より長い。11/30 の説明会では 1.1〜1.4 倍）
 SHORT_RATIO = 0.5
+# 会議中の×の解説で使うモデル（上から順に試す）
+#   会議中はすぐに答えがほしいので、軽くて速い flash-lite を使う（12/22 の実測：1〜3秒。大きいモデルは混雑か10秒以上）
+#   混雑（503）は一瞬のことが多く、1秒後に聞き直すと使えることが多いので、2つの flash-lite を交互に試す
+#   まとめで先に使うモデル（3.6）とは別なので、無料枠の回数をまとめと取り合いにくい
+EXPLAIN_MODELS = [
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-flash-lite-latest",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.6-flash",
+]
+EXPLAIN_RETRY_SEC = 1           # 失敗したとき、次のモデルを試すまで待つ秒数
+EXPLAIN_TIMEOUT_MS = 10000      # 1つのモデルを待つ時間（ミリ秒）。Gemini で決められるいちばん短い時間＝10秒
+EXPLAIN_BEFORE_ROWS = 3         # まとめのときに×の解説を作り足す場合、前の字幕を何行渡すか（会議中の画面と同じ）
+EXPLAIN_LIMIT_SEC = 20          # この秒数をすぎたら、次のモデルは試さない（会議中に長く待たせない）
 # 次の10分を文字起こしするとき、前の10分の最後の何行を参考に渡すか（話者の呼び方をそろえるため）
 CONTEXT_LINES = 5
 BACKEND_DIR = Path(__file__).parent.parent      # backend フォルダ（録音ファイルの場所の基準）
@@ -95,6 +120,9 @@ client = genai.Client()
 #   AI が混んでいるとき、10分ごとに同じ「使えないモデル」を待たないため。会議ごとに None に戻す
 last_good_model = None
 
+# この会議で、返事がないまま時間切れになったモデル（あとまわしにして、同じモデルを何回も待たない）。会議ごとに空にする
+slow_models = []
+
 
 # ▼▼ AI が返す JSON の形 ▼▼ ------------------------------
 # （この形を Gemini に渡すと、必ずこの形の JSON で答えてくれる）
@@ -109,6 +137,7 @@ class UnclearItem(BaseModel):
     expression: str     # わからなかったと思われる表現（原文から短く）
     meaning: str        # 意味の説明（ベトナム語）
     easy_japanese: str  # やさしい日本語での言い換え（別の項目にして、表示を毎回同じ形にする）
+    sentence_meaning: str   # その発言全体で言いたいこと（ベトナム語。字幕の訳がまちがっていてもわかるように）
 
 
 # 手順2で AI が返す答え（10分ぶんの要点）
@@ -194,6 +223,17 @@ def read_time(line):
     except ValueError:
         return None
     return None
+
+
+# ==================================================
+# 文字起こしの最後の発言の時刻（秒）を返す（＝会議のだいたいの長さ。時刻がなければ 0）
+# ==================================================
+def last_time(lines):
+    for i in range(len(lines) - 1, -1, -1):
+        sec = read_time(lines[i])
+        if sec is not None:
+            return sec
+    return 0
 
 
 # ==================================================
@@ -299,6 +339,38 @@ def split_audio(ffmpeg, audio_file, work_dir):
 
 
 # ==================================================
+# Gemini に聞くときの設定を作る
+#   automatic_function_calling：ツール（関数呼び出し）は使わない（余計な注意メッセージが出なくなる）
+#   http_options：待つ時間は timeout_ms まで、失敗しても同じモデルでやり直さない（すぐ次のモデルへ）
+#   schema：答えの JSON の形（文字のまま受け取るときは None）
+# ==================================================
+def make_config(timeout_ms, schema):
+    config = types.GenerateContentConfig(
+        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
+        http_options=types.HttpOptions(timeout=timeout_ms, retry_options=types.HttpRetryOptions(attempts=1)),
+    )
+    # JSON で答えてほしいときは、答えの形も渡す
+    if schema is not None:
+        config.response_mime_type = "application/json"
+        config.response_schema = schema
+    return config
+
+
+# ==================================================
+# 1つのモデルを待つ時間（ミリ秒）を決める
+#   引数:   content_sec  AI に読んでもらう会議の長さ（秒）
+#           max_ms       上限（ミリ秒）
+# ==================================================
+def decide_timeout(content_sec, max_ms):
+    if content_sec < 0:
+        content_sec = 0
+    timeout_ms = WAIT_BASE_MS + int(content_sec * WAIT_PER_SEC_MS)
+    if timeout_ms > max_ms:
+        timeout_ms = max_ms
+    return timeout_ms
+
+
+# ==================================================
 # Gemini に聞く（モデルを上から順に試す）
 #   引数:   contents    AI に送るもの（録音・プロンプト）
 #           timeout_ms  1つのモデルを待つ時間（ミリ秒）
@@ -311,24 +383,19 @@ def ask_gemini(contents, timeout_ms, schema, first_model):
     global last_good_model
 
     # 【処理1】設定を作る
-    #   automatic_function_calling：ツール（関数呼び出し）は使わない（余計な注意メッセージが出なくなる）
-    #   http_options：待つ時間は timeout_ms まで、失敗しても同じモデルでやり直さない（すぐ次のモデルへ）
-    config = types.GenerateContentConfig(
-        automatic_function_calling=types.AutomaticFunctionCallingConfig(disable=True),
-        http_options=types.HttpOptions(timeout=timeout_ms, retry_options=types.HttpRetryOptions(attempts=1)),
-    )
-    # JSON で答えてほしいときは、答えの形も渡す
-    if schema is not None:
-        config.response_mime_type = "application/json"
-        config.response_schema = schema
+    config = make_config(timeout_ms, schema)
 
     # 【処理2】試す順番を決める（first_model があれば先頭にして、残りは SUMMARY_MODELS の順）
+    #         この会議で時間切れになったモデルは、いちばん後ろにする
     models = []
     if first_model is not None:
         models.append(first_model)
     for i in range(len(SUMMARY_MODELS)):
-        if SUMMARY_MODELS[i] != first_model:
+        if SUMMARY_MODELS[i] != first_model and SUMMARY_MODELS[i] not in slow_models:
             models.append(SUMMARY_MODELS[i])
+    for i in range(len(slow_models)):
+        if slow_models[i] != first_model:
+            models.append(slow_models[i])
 
     # 【処理3】モデルを1つずつ試す（失敗したら次のモデル）
     #         全部だめなら少し待って、もう一度全部を試す（混雑は少し待つと直ることが多い）
@@ -336,8 +403,11 @@ def ask_gemini(contents, timeout_ms, schema, first_model):
     for round_no in range(GEMINI_ROUNDS):
         for i in range(len(models)):
             model = models[i]
+            # 2回目からは、時間切れになったモデルは試さない（また長く待つだけになるため）
+            if round_no > 0 and model in slow_models:
+                continue
+            start = time.perf_counter()
             try:
-                start = time.perf_counter()
                 response = client.models.generate_content(model=model, contents=contents, config=config)
                 seconds = time.perf_counter() - start
                 # 返事が空なら失敗とみなして、次のモデルへ
@@ -345,14 +415,23 @@ def ask_gemini(contents, timeout_ms, schema, first_model):
                     raise ValueError("返事が空でした")
                 print("まとめ：" + model + " で作成（" + str(round(seconds, 1)) + " 秒）")
                 last_good_model = model
+                if model in slow_models:
+                    slow_models.remove(model)
                 if schema is None:
                     return response.text
                 # 答えの JSON を schema の形に変換して返す
                 return schema.model_validate_json(response.text)
             except Exception as error:
-                print("まとめ：" + model + " は使えません（" + str(error)[:80] + "）")
+                seconds = time.perf_counter() - start
+                print("まとめ：" + model + " は使えません（" + str(round(seconds)) + " 秒、" + str(error)[:80] + "）")
                 last_error = error
-        # 最後の回でなければ、待ってからもう一度（1回目は15秒、2回目は30秒）
+                # 待つ時間をほとんど使い切っていたら「時間切れ」とみなして、覚えておく
+                if seconds >= timeout_ms / 1000 * 0.9 and model not in slow_models:
+                    slow_models.append(model)
+        # 全部のモデルが時間切れなら、これ以上は待たない（あとで「もう一度まとめる」を押せる）
+        if len(slow_models) >= len(models):
+            break
+        # 最後の回でなければ、待ってからもう一度（5秒 → 10秒 → 15秒）
         if round_no < GEMINI_ROUNDS - 1:
             wait_sec = RETRY_WAIT_SEC * (round_no + 1)
             print("まとめ：どのモデルも使えないので、" + str(wait_sec) + " 秒待ってもう一度試します")
@@ -386,8 +465,11 @@ def transcribe_part(part_file, offset_sec, previous_lines):
 
     # 【処理2】録音とプロンプトを送って、文字起こししてもらう（10分で約1.8MB なので、そのまま送れる）
     #         前の10分でうまくいったモデルから試す
-    audio = types.Part.from_bytes(data=part_file.read_bytes(), mime_type="audio/ogg")
-    text = ask_gemini([audio, prompt], TRANSCRIBE_TIMEOUT_MS, None, last_good_model)
+    #         待つ時間は録音の長さで決める（音質は 24kbps なので、ファイルの大きさ × 8 ÷ 24000 ＝ 秒数）
+    data = part_file.read_bytes()
+    audio = types.Part.from_bytes(data=data, mime_type="audio/ogg")
+    timeout_ms = decide_timeout(len(data) * 8 / 24000, TRANSCRIBE_TIMEOUT_MS)
+    text = ask_gemini([audio, prompt], timeout_ms, None, last_good_model)
 
     # 【処理3】1行ずつ見て、時刻を「会議の始めから」に直す
     #   例：2つ目の10分（offset_sec = 600）の "[01:05]" → 会議の "[11:05]"
@@ -558,13 +640,14 @@ def make_part_points(start_sec, part_lines, subtitles, language):
     prompt += "・文字起こしにないことは書かない。中身のある話がなければ、空のリストにする。\n"
     prompt += "\n文字起こし：\n" + text + "\n"
 
-    # 【処理3】AI に聞く（前の10分でうまくいったモデルから試す）
+    # 【処理3】AI に聞く（前の10分でうまくいったモデルから試す。待つ時間は、この部分の長さで決める）
     #         失敗したとき・文字が十分あるのに要点が0個のときは、もう一度だけ聞く
+    timeout_ms = decide_timeout(last_time(part_lines) - start_sec, POINTS_TIMEOUT_MS)
     answer = None
     last_error = None
     for attempt in range(POINTS_TRIES):
         try:
-            result = ask_gemini([prompt], POINTS_TIMEOUT_MS, PartPoints, last_good_model)
+            result = ask_gemini([prompt], timeout_ms, PartPoints, last_good_model)
         except Exception as error:
             # ask_gemini が待って試し直してもだめだったので、これ以上は聞かない
             print("まとめ：要点を作れませんでした（" + str(error)[:80] + "）")
@@ -745,7 +828,9 @@ def make_prompt(my_name, target_lang, subtitles, transcript_lines, from_audio, a
     prompt += star_lines
     prompt += "7. unclear：利用者が会議中に×（わからない）を付けた発言の解説。下の一覧と同じ順番・同じ件数で作る。\n"
     prompt += "   expression はわからなかったと思われる表現を原文から短く抜き出す、\n"
-    prompt += "   meaning は" + language + "での意味の説明だけ、easy_japanese はやさしい日本語での言い換えだけを書く。\n"
+    prompt += "   meaning は" + language + "での意味の説明だけ、easy_japanese はやさしい日本語での言い換えだけ、\n"
+    prompt += "   sentence_meaning はその発言全体で言いたいことを、必ず" + language + "で1〜2文で書く"
+    prompt += "（meaning と sentence_meaning は" + language + "、easy_japanese だけ日本語）。\n"
     prompt += unclear_lines
     prompt += "\n"
     prompt += "注意：★・× の原文は会議中の自動字幕なので、誤りがあることがある。文字起こしの同じ時刻の発言を正しいものとする。\n"
@@ -765,16 +850,72 @@ def make_prompt(my_name, target_lang, subtitles, transcript_lines, from_audio, a
 
 
 # ==================================================
+# まとめの AI が作った×の解説から、使ってよいものだけを選ぶ
+#   ・数が×の数と違うときは、どの×の解説かわからないので、1つも使わない
+#   ・解説した言葉が、その×の発言の中にないときは使わない（ほかの発言の解説かもしれない）
+#   （12/22 の実測：軽いモデルは0件で返したり、×ではない発言の言葉を解説したりすることがあった）
+#   戻り値: 使う解説のリスト と その行番号のリスト（同じ順番）
+# ==================================================
+def pick_explanations(answers, subtitles):
+    # 【処理1】×を付けた行を、順番に集める
+    unclear_rows = []
+    for i in range(len(subtitles)):
+        if subtitles[i]["is_unclear"] == 1:
+            unclear_rows.append(subtitles[i])
+    if len(answers) != len(unclear_rows):
+        return [], []
+
+    # 【処理2】i 番目の解説の言葉が、i 番目の×の発言にあるか調べる（空白の違いは気にしない）
+    picked = []
+    row_nos = []
+    for i in range(len(answers)):
+        expression = answers[i].expression.replace(" ", "").replace("　", "").strip("「」")
+        text = unclear_rows[i]["original_text"].replace(" ", "").replace("　", "")
+        if expression != "" and expression in text:
+            picked.append(answers[i])
+            row_nos.append(unclear_rows[i]["row_no"])
+    return picked, row_nos
+
+
+# ==================================================
+# まだ解説がない×の発言を、1件ずつ AI に解説してもらって保存する
+#   （まとめの AI の解説が使えなかったとき。会議中に作った解説がある×は、そのまま使う）
+#   引数:   used_row_nos  まとめの AI の解説を使う行番号（この行は作らない）
+# ==================================================
+def fill_explanations(meeting_id, target_lang, subtitles, used_row_nos):
+    # 【処理1】もう解説がある×の行番号を集める
+    explained = list(used_row_nos)
+    for item in get_explanations(meeting_id):
+        explained.append(item["row_no"])
+
+    # 【処理2】解説がない×だけを、1件ずつ作る
+    for i in range(len(subtitles)):
+        row = subtitles[i]
+        if row["is_unclear"] == 0 or row["row_no"] in explained:
+            continue
+        # 前の字幕を数行つなげる（意味を考える参考）
+        before_lines = subtitles_to_lines(subtitles[max(0, i - EXPLAIN_BEFORE_ROWS):i], 0, None)
+        before_text = "\n".join(before_lines)
+        try:
+            item = explain_unclear(target_lang, row["original_text"], before_text)
+            save_explanation(meeting_id, row["row_no"], item)
+        except Exception as error:
+            # 1件失敗しても、ほかの×とまとめは続ける
+            print("まとめ：×の解説を作れませんでした（" + str(error)[:80] + "）")
+
+
+# ==================================================
 # 会議のまとめを作って、DB に保存する（会議の終わりに、裏で動く）
 #   引数:   meeting_id  会議ID
 # ==================================================
 def make_summary(meeting_id):
-    # 関数の外の変数 last_good_model を書きかえるための宣言
-    global last_good_model
+    # 関数の外の変数を書きかえるための宣言
+    global last_good_model, slow_models
 
     try:
         # 【処理1】会議と字幕を DB から読む（モデルの記憶は、会議ごとに消す）
         last_good_model = None
+        slow_models = []
         meeting = get_meeting(meeting_id)
         subtitles = get_subtitles(meeting_id)
         start = time.perf_counter()
@@ -798,7 +939,14 @@ def make_summary(meeting_id):
         # 【処理5】手順3：全体から、概要・話題・大事な要点・決定事項・TODO・×の解説を作る
         #         （まとめは考える量が多いので、いつもの順番（3.6 から）で試す）
         prompt = make_prompt(meeting["my_name"], meeting["target_lang"], subtitles, transcript_lines, from_audio, all_points)
-        answer = ask_gemini([prompt], SUMMARY_TIMEOUT_MS, SummaryAnswer, None)
+        timeout_ms = decide_timeout(last_time(transcript_lines), SUMMARY_TIMEOUT_MS)
+        answer = ask_gemini([prompt], timeout_ms, SummaryAnswer, None)
+
+        # 【処理5-2】×の解説は、正しい×の発言と合っているものだけ使う。足りない×は1件ずつ作る
+        unclear, used_row_nos = pick_explanations(answer.unclear, subtitles)
+        if len(used_row_nos) < len(unclear_row_nos):
+            print("まとめ：×の解説は " + str(len(unclear_row_nos)) + " 件のうち " + str(len(used_row_nos)) + " 件だけ使います")
+            fill_explanations(meeting_id, meeting["target_lang"], subtitles, used_row_nos)
 
         # 【処理6】文字起こし・要点・AI の答えを1つにして、DB に保存する（状態は done になる）
         result = SummaryResult(
@@ -807,9 +955,9 @@ def make_summary(meeting_id):
             topics=build_topics(answer, all_points, meeting["target_lang"]),
             decisions=answer.decisions,
             todos=answer.todos,
-            unclear=answer.unclear,
+            unclear=unclear,
         )
-        save_summary(meeting_id, result, unclear_row_nos)
+        save_summary(meeting_id, result, used_row_nos)
         seconds = time.perf_counter() - start
         print("まとめ：会議ID " + str(meeting_id) + " のまとめを保存しました（話題 " + str(len(result.topics))
               + " 個、全部で " + str(round(seconds)) + " 秒）")
@@ -818,3 +966,61 @@ def make_summary(meeting_id):
         # 【処理7】失敗したら、状態を error にする（あとで、もう一度作れる）
         print("まとめ：会議ID " + str(meeting_id) + " のまとめに失敗しました：" + str(error))
         set_meeting_status(meeting_id, "error")
+
+
+# ==================================================
+# 会議中の×の解説：AI に送るプロンプトを作る
+#   引数:   target_lang    訳す言語コード（例: "vi"）
+#           original_text  ×が付いた発言（字幕の原文）
+#           before_text    その前の発言（意味を考えるための参考。なければ空の文字）
+# ==================================================
+def make_explain_prompt(target_lang, original_text, before_text):
+    language = LANGUAGE_NAMES.get(target_lang, target_lang)
+    if before_text == "":
+        before_text = "（なし）"
+
+    prompt = ""
+    prompt += "下は、日本語の会議の自動字幕です。" + language + "を話す参加者が「対象の発言」に「わからない」の印を付けました。\n"
+    prompt += "会議中にすぐ読めるように、次の内容を短く JSON で書いてください。\n"
+    prompt += "- expression：対象の発言の中で、外国人にいちばん難しい言葉か言い回しを1つ、短く抜き出す\n"
+    prompt += "- meaning：その言葉の、この場面での意味を" + language + "で1文\n"
+    prompt += "- easy_japanese：その言葉の、やさしい日本語での言い換え（短く）\n"
+    prompt += "- sentence_meaning：対象の発言全体で言いたいことを" + language + "で1〜2文（数字と単位は正確に）\n"
+    prompt += "注意：自動字幕なので、聞き間違いがあることがある。前の発言も見て、正しい意味を考える。\n"
+    prompt += "数字が空白で分かれていることがある。続けて言った1つの数字として読む（例：「500 60万円」は 560万円、「3 65日」は 365日）。\n"
+    prompt += "\n前の発言：\n" + before_text + "\n"
+    prompt += "\n対象の発言：\n" + original_text + "\n"
+    return prompt
+
+
+# ==================================================
+# 会議中の×の解説を作る（×が押されたときに呼ばれる）
+#   戻り値: 解説（UnclearItem）。どのモデルも使えなければエラーになる
+# ==================================================
+def explain_unclear(target_lang, original_text, before_text):
+    # 【処理1】プロンプトと設定を作る
+    prompt = make_explain_prompt(target_lang, original_text, before_text)
+    config = make_config(EXPLAIN_TIMEOUT_MS, UnclearItem)
+
+    # 【処理2】モデルを1つずつ試す（失敗したら次のモデル。決めた時間をすぎたらやめる）
+    start = time.perf_counter()
+    last_error = None
+    for i in range(len(EXPLAIN_MODELS)):
+        model = EXPLAIN_MODELS[i]
+        if time.perf_counter() - start > EXPLAIN_LIMIT_SEC:
+            break
+        try:
+            response = client.models.generate_content(model=model, contents=[prompt], config=config)
+            if response.text is None or response.text.strip() == "":
+                raise ValueError("返事が空でした")
+            answer = UnclearItem.model_validate_json(response.text)
+            seconds = time.perf_counter() - start
+            print("×の解説：" + model + " で作成（" + str(round(seconds, 1)) + " 秒）")
+            return answer
+        except Exception as error:
+            print("×の解説：" + model + " は使えません（" + str(error)[:80] + "）")
+            last_error = error
+            time.sleep(EXPLAIN_RETRY_SEC)
+
+    # 【処理3】全部だめなら、エラーにする（画面で「もう一度」を押せる）
+    raise last_error

@@ -5,7 +5,7 @@
     内容:       会議のまとめ画面（minutes.html）の動き
                 ① 画面を開いたとき：URL に id があればまとめ、なければ会議の一覧を表示する
                 ② サーバーとのやりとり（会議の一覧・まとめを読む、まとめを作り直してもらう）
-                ③ 会議の一覧を表示する
+                ③ 会議の一覧を表示する（いらない会議を選んで削除できる）
                 ④ まとめを読む（AI がまとめを作っている間は、10秒ごとに読み直す）
                 ⑤ まとめマップを作る：中心（会議）→ 枝 → 項目 → くわしい説明 → 前後の会話
                    「わからないを、そのままにしない」ために、押したところだけ開く（一度に全部見せない）
@@ -21,6 +21,8 @@ const doc = document;
 const messageBox = doc.querySelector("#message");
 const listSection = doc.querySelector("#listSection");
 const meetingList = doc.querySelector("#meetingList");
+const deleteButton = doc.querySelector("#deleteBtn");
+const deleteStatusText = doc.querySelector("#deleteStatus");
 const detailSection = doc.querySelector("#detailSection");
 const waitingBox = doc.querySelector("#waitingBox");
 const doneBox = doc.querySelector("#doneBox");
@@ -49,6 +51,7 @@ let pollTimer = null;        // 10秒後に読み直すタイマー
 let lastStatus = null;       // 前に読んだときの状態（「まとめ中 → 完成」に変わったことを知るため）
 const openKeys = new Set();  // 開いている部分の名前の一覧（読み直して地図を作り直しても、開いたままにするため）
 let toggles = [];            // 開く・閉じるができる部分の一覧（「すべて開く」「すべて閉じる」で使う）
+let selectedMeetings = [];   // 一覧で、削除するために選んだ会議
 let transcriptLines = [];    // 文字起こしを1行ずつに分けたもの（例：{ sec: 12, text: "[00:12] 話者A: …" }）
 // ▲▲ 変数 ▲▲ -------------------------------------------
 
@@ -173,8 +176,14 @@ async function getMeetingList() {
 }
 
 // 会議のまとめを読む（GET /api/meetings/{id}）
+//   サーバーにつながらないとき（サーバーを止めたときなど）は null を返す
 async function getMeetingSummary(id) {
-    const response = await fetch("/api/meetings/" + id);
+    let response = null;
+    try {
+        response = await fetch("/api/meetings/" + id);
+    } catch (error) {
+        return null;
+    }
     if (response.status === 404) {
         throw new Error("：この会議は見つかりません（ID：" + id + "）");
     }
@@ -194,11 +203,30 @@ async function requestRemake(id) {
 }
 
 
+// 会議を削除してもらう（DELETE /api/meetings/{id}）
+async function requestDelete(id) {
+    const response = await fetch("/api/meetings/" + id, { method: "DELETE" });
+    if (response.ok === false) {
+        // サーバーが書いた理由（detail）があれば見せる（なければエラー番号だけ）
+        let reason = "（" + response.status + "）";
+        try {
+            const result = await response.json();
+            reason = result.detail;
+        } catch (error) {
+            // 理由が書かれていない（JSON ではない）ときは、番号のまま
+        }
+        throw new Error(reason);
+    }
+}
+
+
 // ==================================================
 // ③ 会議の一覧を表示する
 // ==================================================
 async function showMeetingList() {
     listSection.classList.remove("d-none");
+    selectedMeetings = [];
+    updateDeleteButton();
     try {
         // 【処理1】サーバーから会議の一覧を読む
         const meetings = await getMeetingList();
@@ -208,7 +236,7 @@ async function showMeetingList() {
         if (meetings.length === 0) {
             const tr = makeElement("tr", "", null);
             const td = makeElement("td", "text-muted small p-2", "会議がまだありません。会議画面で会議を開始してください。");
-            td.colSpan = 5;
+            td.colSpan = 6;
             tr.appendChild(td);
             meetingList.appendChild(tr);
             return;
@@ -218,6 +246,7 @@ async function showMeetingList() {
         for (let i = 0; i < meetings.length; i++) {
             const meeting = meetings[i];
             const tr = makeElement("tr", "", null);
+            tr.appendChild(createSelectCell(meeting));
             tr.appendChild(makeElement("td", "", String(meeting.id)));
             tr.appendChild(makeElement("td", "", meeting.title));
             tr.appendChild(makeElement("td", "", formatDateTime(meeting.started_at)));
@@ -241,6 +270,74 @@ async function showMeetingList() {
     }
 }
 
+// 一覧の左のチェックボックスを作る（まとめを作っている途中の会議は選べない）
+function createSelectCell(meeting) {
+    const td = makeElement("td", "", null);
+    const checkbox = makeElement("input", "form-check-input", null);
+    checkbox.type = "checkbox";
+    checkbox.ariaLabel = meeting.title + " を選ぶ";
+    if (meeting.status === "summarizing") {
+        checkbox.disabled = true;
+        checkbox.title = "まとめを作っている途中なので、削除できません";
+    }
+    checkbox.onchange = function () {
+        if (checkbox.checked === true) {
+            selectedMeetings.push(meeting);
+        } else {
+            selectedMeetings.splice(selectedMeetings.indexOf(meeting), 1);
+        }
+        updateDeleteButton();
+    };
+    td.appendChild(checkbox);
+    return td;
+}
+
+// 「選んだ会議を削除」ボタンの件数と、押せるかどうかを新しくする
+function updateDeleteButton() {
+    deleteButton.textContent = "選んだ会議を削除（" + selectedMeetings.length + "件）";
+    deleteButton.disabled = selectedMeetings.length === 0;
+}
+
+// 「選んだ会議を削除」
+deleteButton.onclick = async function () {
+    // 【処理1】何が消えるかを見せて、確認する（元に戻せないため）
+    let text = "次の " + selectedMeetings.length + " 件の会議を削除しますか？\n\n";
+    for (let i = 0; i < selectedMeetings.length; i++) {
+        const meeting = selectedMeetings[i];
+        text = text + "・" + meeting.id + "　" + meeting.title + "（" + formatDateTime(meeting.started_at) + "）";
+        if (meeting.status === "live") {
+            text = text + " ※まだ終わっていない会議です";
+        }
+        text = text + "\n";
+    }
+    text = text + "\n字幕・録音・まとめがすべて消えます。元には戻せません。";
+    if (confirm(text) === false) {
+        return;
+    }
+
+    // 【処理2】1件ずつ削除する（途中で失敗しても、残りは続ける）
+    hideMessage();
+    deleteButton.disabled = true;
+    const targets = selectedMeetings;
+    let deletedCount = 0;
+    let errorText = "";
+    for (let i = 0; i < targets.length; i++) {
+        try {
+            await requestDelete(targets[i].id);
+            deletedCount = deletedCount + 1;
+        } catch (error) {
+            errorText = errorText + "「" + targets[i].title + "」を削除できませんでした：" + error.message + "　";
+        }
+    }
+
+    // 【処理3】一覧を読み直して、結果を表示する
+    await showMeetingList();
+    deleteStatusText.textContent = deletedCount + " 件を削除しました";
+    if (errorText !== "") {
+        showMessage(errorText);
+    }
+};
+
 
 // ==================================================
 // ④ まとめを読む
@@ -257,6 +354,15 @@ async function loadMeeting() {
     try {
         // 【処理2】サーバーからまとめを読む
         const data = await getMeetingSummary(meetingId);
+
+        // 【処理2-2】サーバーにつながらなければ、お知らせを出して10秒後にもう一度読む
+        //           （サーバーを起動し直したら、この画面も自動で元に戻る）
+        if (data === null) {
+            waitingBox.classList.add("d-none");
+            showMessage("サーバーにつながりません。サーバーを起動すると、自動で読み直します。");
+            pollTimer = setTimeout(loadMeeting, POLL_INTERVAL_MS);
+            return;
+        }
         hideMessage();
         detailSection.classList.remove("d-none");
         doc.title = "LingoAI - " + data.meeting.title;

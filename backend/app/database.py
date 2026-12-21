@@ -13,11 +13,13 @@
                 ・get_subtitles()     会議の字幕を全部読む
                 ・set_meeting_status() 会議の状態を変える
                 ・save_summary()      会議のまとめ（文字起こし・概要・話題と要点・決定事項・TODO・×の解説）を保存する
+                ・save_explanation()  会議中に作った×の解説を1件保存する
                 ・get_meetings()      会議の一覧を読む（新しい順）
                 ・get_todos()         会議の TODO を読む
                 ・get_explanations()  ×を付けた字幕の解説を読む
                 ・get_topics()        会議の話題（目次）を読む
                 ・get_key_points()    会議の要点を読む
+                ・delete_meeting()    会議を1件、字幕・まとめごと削除する
                 ・reset_unfinished_summaries()  「まとめ中」のまま止まった会議を「エラー」にする（サーバー起動時）
 """
 
@@ -419,8 +421,72 @@ def set_meeting_status(meeting_id, status):
 
 
 # ==================================================
+# ×の解説を1件入れかえる（古い解説を消してから追加する。commit は呼んだ側でする）
+#   引数:   cursor      呼んだ側の cursor（同じトランザクションの中で実行するため）
+#           item        AI の解説（summary.py の UnclearItem）
+#   戻り値: 追加した行の数（0 なら、その字幕はまだ保存されていない）
+# ==================================================
+def replace_explanation(cursor, meeting_id, row_no, item):
+    # 【処理1】この字幕の古い解説を消す
+    sql = ""
+    sql += "DELETE FROM explanations "
+    sql += "WHERE subtitle_id IN (SELECT id FROM subtitles WHERE meeting_id = %s AND row_no = %s)"
+    print(sql)
+    cursor.execute(sql, (meeting_id, row_no))
+
+    # 【処理2】解説の「意味」「やさしい日本語」「発言全体の意味」を改行でつないで、1つの列にする
+    meaning = item.meaning
+    meaning += "\n" + "やさしい日本語：" + item.easy_japanese
+    meaning += "\n" + "この発言の意味：" + item.sentence_meaning
+
+    # 【処理3】新しい解説を追加する
+    #         字幕ID は「会議ID＋行番号」から SELECT で探して入れる（INSERT … SELECT）
+    sql = ""
+    sql += "INSERT INTO explanations (subtitle_id, expression, meaning) "
+    sql += "SELECT id, %s, %s FROM subtitles WHERE meeting_id = %s AND row_no = %s"
+    print(sql)
+    cursor.execute(sql, (item.expression[:255], meaning, meeting_id, row_no))
+    return cursor.rowcount
+
+
+# ==================================================
+# 会議中に作った×の解説を1件保存する
+#   戻り値: 保存した行の数（0 なら、その字幕はまだ保存されていない）
+# ==================================================
+def save_explanation(meeting_id, row_no, item):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】古い解説があれば消して、新しい解説を追加する
+        count = replace_explanation(cursor, meeting_id, row_no, item)
+
+        # 【処理3】正常終了ならコミット
+        conn.commit()
+        return count
+
+    except Exception as error:
+        # 【処理4】エラーの場合は、ロールバックを行う
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理5】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
 # 会議のまとめを保存する（文字起こし・概要・話題と要点・決定事項・TODO・×の解説）
-#   ・同じ会議のまとめを作り直すときのために、古い TODO・解説・話題は先に消す（要点は話題と一緒に消える）
+#   ・同じ会議のまとめを作り直すときのために、古い TODO・話題は先に消す（要点は話題と一緒に消える）
 #   ・全部保存できたときだけ確定する（途中で失敗したら、全部取り消す）
 #   引数:   meeting_id       会議ID
 #           result           AI が作ったまとめ（summary.py の SummaryResult）
@@ -436,13 +502,7 @@ def save_summary(meeting_id, result, unclear_row_nos):
         conn = get_connection()
         cursor = conn.cursor()
 
-        # 【処理2】古い ×の解説 と TODO を消す（作り直しのとき）
-        sql = ""
-        sql += "DELETE FROM explanations "
-        sql += "WHERE subtitle_id IN (SELECT id FROM subtitles WHERE meeting_id = %s)"
-        print(sql)
-        cursor.execute(sql, (meeting_id,))
-
+        # 【処理2】古い TODO を消す（作り直しのとき）
         sql = "DELETE FROM todos WHERE meeting_id = %s"
         print(sql)
         cursor.execute(sql, (meeting_id,))
@@ -479,20 +539,14 @@ def save_summary(meeting_id, result, unclear_row_nos):
             todo = result.todos[i]
             cursor.execute(sql, (meeting_id, todo.content[:255], todo.assignee[:50], todo.due[:50], todo.is_mine))
 
-        # 【処理4】×の解説を1件ずつ追加する（i 番目の解説 → i 番目の×の行）
-        #         字幕ID は「会議ID＋行番号」から SELECT で探して入れる（INSERT … SELECT）
-        sql = ""
-        sql += "INSERT INTO explanations (subtitle_id, expression, meaning) "
-        sql += "SELECT id, %s, %s FROM subtitles WHERE meeting_id = %s AND row_no = %s"
-        print(sql + "　（" + str(len(result.unclear)) + " 件）")
+        # 【処理4】×の解説を1件ずつ入れかえる（i 番目の解説 → i 番目の×の行）
+        #         会議中に作った解説より、録音から作り直した解説のほうが正確なので置きかえる
+        #         （AI の解説が足りない行は、会議中の解説をそのまま残す）
         for i in range(len(result.unclear)):
             # AI の解説が×の数より多いときは、余りは使わない
             if i >= len(unclear_row_nos):
                 break
-            item = result.unclear[i]
-            # 解説は「意味の説明」と「やさしい日本語」を改行でつないで、1つの列に保存する
-            meaning = item.meaning + "\n" + "やさしい日本語：" + item.easy_japanese
-            cursor.execute(sql, (item.expression[:255], meaning, meeting_id, unclear_row_nos[i]))
+            replace_explanation(cursor, meeting_id, unclear_row_nos[i], result.unclear[i])
 
         # 【処理5】文字起こし・決定事項（リストを改行でつないで、1つの文字にする）・概要を保存して、状態を done にする
         transcript = "\n".join(result.transcript)
@@ -515,6 +569,60 @@ def save_summary(meeting_id, result, unclear_row_nos):
 
     finally:
         # 【処理8】MySQL との接続を切断する
+        if cursor is not None:
+            cursor.close()
+        if conn is not None:
+            conn.close()
+
+
+# ==================================================
+# 会議を1件削除する（字幕・×の解説・TODO・話題・要点も全部消える。元には戻せない）
+#   ・会議表の行は、ほかの表から参照されている（外部キー）ので、参照している側から順番に消す
+#     （×の解説は字幕と一緒に、要点は話題と一緒に消える：ON DELETE CASCADE）
+#   ・全部消せたときだけ確定する（途中で失敗したら、全部取り消す）
+#   戻り値: 削除した会議の数（0 なら、その会議IDはない）
+# ==================================================
+def delete_meeting(meeting_id):
+    # データベース接続に必要な変数
+    conn = None
+    cursor = None
+
+    try:
+        # 【処理1】データベースに接続する
+        conn = get_connection()
+        cursor = conn.cursor()
+
+        # 【処理2】話題（＋要点）・TODO・字幕（＋×の解説）を消す
+        sql = "DELETE FROM topics WHERE meeting_id = %s"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        sql = "DELETE FROM todos WHERE meeting_id = %s"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        sql = "DELETE FROM subtitles WHERE meeting_id = %s"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+
+        # 【処理3】最後に、会議を消す
+        sql = "DELETE FROM meetings WHERE id = %s"
+        print(sql)
+        cursor.execute(sql, (meeting_id,))
+        count = cursor.rowcount
+
+        # 【処理4】正常終了ならコミット
+        conn.commit()
+        return count
+
+    except Exception as error:
+        # 【処理5】エラーの場合は、ロールバックを行う
+        if conn is not None:
+            conn.rollback()
+        raise error
+
+    finally:
+        # 【処理6】MySQL との接続を切断する
         if cursor is not None:
             cursor.close()
         if conn is not None:
