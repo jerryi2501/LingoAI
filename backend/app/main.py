@@ -9,6 +9,7 @@
                 ・POST /api/meetings                 会議を開始する（会議IDを返す）
                 ・POST /api/meetings/{id}/subtitles  字幕をまとめて保存する
                 ・POST /api/explain                  ×を付けた発言を、AI がすぐに解説する（会議中）
+                ・POST /api/support                  今聞かれていることと、日本語の言い方を返す（会議中の発言サポート）
                 ・POST /api/meetings/{id}/end        会議を終了して、まとめ作りを始める（裏で動く）
                 ・POST /api/meetings/{id}/summary    まとめを作り直す（失敗したときなど）
                 ・POST /api/meetings/{id}/audio      会議の録音ファイルを受け取って保存する
@@ -37,7 +38,7 @@ from app.database import (
     set_meeting_status,
 )
 from app.live_token import create_live_token
-from app.summary import explain_unclear, make_summary
+from app.summary import explain_unclear, make_summary, make_support
 # ▲▲ ライブラリの読み込み ▲▲ ---------------------------
 
 
@@ -260,6 +261,34 @@ def explain(body: ExplainRequest):
         except Exception as error:
             print("×の解説：保存できませんでした（" + str(error) + "）")
     return item
+
+
+# ==================================================
+# POST /api/support
+# 発言サポート：今聞かれていることと、日本語の言い方（答える・聞き返す・後で答える）を返す
+#   ・その場で使うものなので、DB には保存しない
+# ==================================================
+
+# POST で受け取る JSON の形
+class SupportRequest(BaseModel):
+    target_language: str            # 訳す言語コード
+    my_name: str | None = None      # 利用者の名前（聞かれているのが利用者かを調べるため）
+    talk_text: str                  # 最近の会話（「相手：…」「自分：…」。古い順）
+
+
+@app.post("/api/support")
+def support(body: SupportRequest):
+    # 【処理1】対応していない言語・会話が空なら 400 エラーを返す
+    if is_supported_language(body.target_language) is False:
+        raise HTTPException(status_code=400, detail="対応していない言語です")
+    if body.talk_text.strip() == "":
+        raise HTTPException(status_code=400, detail="会話がまだありません")
+
+    # 【処理2】AI に考えてもらって返す（どのモデルも使えないときは 503 エラーを返す）
+    try:
+        return make_support(body.target_language, body.my_name, body.talk_text)
+    except Exception:
+        raise HTTPException(status_code=503, detail="AI が混んでいます。少し待ってから、もう一度押してください")
 
 
 # ==================================================

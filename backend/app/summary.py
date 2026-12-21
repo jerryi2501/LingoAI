@@ -4,6 +4,7 @@
     更新日:     2026/11/30  長い会議に対応（録音を10分ずつに分けて文字起こし → 文字起こしからまとめ）
                 2026/12/01  話題ごとの要点を追加（10分ずつ要点を出す → 全体を話題に分ける）
                 2026/12/22  会議中の×の解説を追加（×を押したら、その発言をすぐに解説する）
+                            発言サポートを追加（今聞かれていることと、日本語の言い方を3つ出す）
     作成者:     nguyen dinh thai
     内容:       会議の録音から、AI（Gemini）で「会議のまとめ」を作る（会議が終わったあと、裏で動く）
                 手順1. 録音を10分ずつに分けて（ffmpeg）、1つずつ AI で文字起こしする（話者つき）
@@ -83,7 +84,7 @@ POINTS_TRIES = 2
 # 文字起こしが、同じ10分の会議中の字幕の文字数のこの割合より短ければ「途中で切れた」とみなす
 #   （ふつうは文字起こしのほうが字幕より長い。11/30 の説明会では 1.1〜1.4 倍）
 SHORT_RATIO = 0.5
-# 会議中の×の解説で使うモデル（上から順に試す）
+# 会議中の×の解説・発言サポートで使うモデル（上から順に試す）
 #   会議中はすぐに答えがほしいので、軽くて速い flash-lite を使う（12/22 の実測：1〜3秒。大きいモデルは混雑か10秒以上）
 #   混雑（503）は一瞬のことが多く、1秒後に聞き直すと使えることが多いので、2つの flash-lite を交互に試す
 #   まとめで先に使うモデル（3.6）とは別なので、無料枠の回数をまとめと取り合いにくい
@@ -138,6 +139,22 @@ class UnclearItem(BaseModel):
     meaning: str        # 意味の説明（ベトナム語）
     easy_japanese: str  # やさしい日本語での言い換え（別の項目にして、表示を毎回同じ形にする）
     sentence_meaning: str   # その発言全体で言いたいこと（ベトナム語。字幕の訳がまちがっていてもわかるように）
+
+
+# 発言サポートで AI が返す答え
+class SupportReply(BaseModel):
+    ja: str             # そのまま声に出せる日本語
+    reading: str        # 読み方（ひらがな）
+    translated: str     # 意味（ベトナム語）
+
+
+class SupportAnswer(BaseModel):
+    is_asked: bool              # 利用者が何か聞かれているか
+    question_ja: str            # 聞かれている文（字幕から抜き出す）
+    question_translated: str    # 何を聞かれているか（ベトナム語）
+    answer: SupportReply        # 答える
+    ask_back: SupportReply      # 聞き返す
+    later: SupportReply         # 確認してから答える
 
 
 # 手順2で AI が返す答え（10分ぶんの要点）
@@ -994,17 +1011,19 @@ def make_explain_prompt(target_lang, original_text, before_text):
 
 
 # ==================================================
-# 会議中の×の解説を作る（×が押されたときに呼ばれる）
-#   戻り値: 解説（UnclearItem）。どのモデルも使えなければエラーになる
+# 会議中に、軽いモデルですぐに聞く（×の解説・発言サポートで使う）
+#   ・モデルを1つずつ試す（失敗したら次のモデル。決めた時間をすぎたらやめる）
+#   引数:   prompt  AI に送る文章
+#           schema  答えの JSON の形
+#           label   ログに出す名前（例: "×の解説"）
+#   戻り値: schema の形の答え。どのモデルも使えなければエラーになる
 # ==================================================
-def explain_unclear(target_lang, original_text, before_text):
-    # 【処理1】プロンプトと設定を作る
-    prompt = make_explain_prompt(target_lang, original_text, before_text)
-    config = make_config(EXPLAIN_TIMEOUT_MS, UnclearItem)
-
-    # 【処理2】モデルを1つずつ試す（失敗したら次のモデル。決めた時間をすぎたらやめる）
+def ask_quick(prompt, schema, label):
+    config = make_config(EXPLAIN_TIMEOUT_MS, schema)
     start = time.perf_counter()
     last_error = None
+
+    # 【処理1】モデルを1つずつ試す
     for i in range(len(EXPLAIN_MODELS)):
         model = EXPLAIN_MODELS[i]
         if time.perf_counter() - start > EXPLAIN_LIMIT_SEC:
@@ -1013,14 +1032,65 @@ def explain_unclear(target_lang, original_text, before_text):
             response = client.models.generate_content(model=model, contents=[prompt], config=config)
             if response.text is None or response.text.strip() == "":
                 raise ValueError("返事が空でした")
-            answer = UnclearItem.model_validate_json(response.text)
+            answer = schema.model_validate_json(response.text)
             seconds = time.perf_counter() - start
-            print("×の解説：" + model + " で作成（" + str(round(seconds, 1)) + " 秒）")
+            print(label + "：" + model + " で作成（" + str(round(seconds, 1)) + " 秒）")
             return answer
         except Exception as error:
-            print("×の解説：" + model + " は使えません（" + str(error)[:80] + "）")
+            print(label + "：" + model + " は使えません（" + str(error)[:80] + "）")
             last_error = error
             time.sleep(EXPLAIN_RETRY_SEC)
 
-    # 【処理3】全部だめなら、エラーにする（画面で「もう一度」を押せる）
+    # 【処理2】全部だめなら、エラーにする（画面で「もう一度」を押せる）
     raise last_error
+
+
+# ==================================================
+# 会議中の×の解説を作る（×が押されたときに呼ばれる）
+#   戻り値: 解説（UnclearItem）。どのモデルも使えなければエラーになる
+# ==================================================
+def explain_unclear(target_lang, original_text, before_text):
+    prompt = make_explain_prompt(target_lang, original_text, before_text)
+    return ask_quick(prompt, UnclearItem, "×の解説")
+
+
+# ==================================================
+# 発言サポート：AI に送るプロンプトを作る
+#   引数:   target_lang  訳す言語コード（例: "vi"）
+#           my_name      利用者の名前（なければ None）
+#           talk_text    最近の会話（「相手：…」「自分：…」を古い順に。最後の行が今）
+# ==================================================
+def make_support_prompt(target_lang, my_name, talk_text):
+    language = LANGUAGE_NAMES.get(target_lang, target_lang)
+    if my_name is None or my_name.strip() == "":
+        my_name = "（未入力）"
+
+    prompt = ""
+    prompt += "下は、今行われている日本語の会議の自動字幕です（古い順。最後の行が今）。\n"
+    prompt += "「自分」は利用者の発言、「相手」はほかの参加者の発言です。利用者の名前：" + my_name + "（" + language + "を話す人）。\n"
+    prompt += "利用者は今、発言を求められて、何と言えばいいか困っています。すぐ読めるように短く、次の内容を JSON で書いてください。\n"
+    prompt += "- is_asked：最後のほうの会話で、利用者（または参加者全員）が質問・依頼・意見を求められていれば true。\n"
+    prompt += "  ほかの人の名前を呼んで聞いているだけなら false。\n"
+    prompt += "- question_ja：聞かれている文を、字幕からそのまま短く抜き出す（false のときは、今の話題を日本語で1文）\n"
+    prompt += "- question_translated：何を聞かれているか・何を求められているかを" + language + "で1〜2文（false のときは、今の話題）。\n"
+    prompt += "  「それ」「そのへん」などは、前の会話から何のことかを入れて書く。遠回しな言い方は、本当に言いたいことを書く\n"
+    prompt += "- answer：自分の考えや状況を言って、質問に答えるときの言い方（「確認します」だけにしない）\n"
+    prompt += "- ask_back：意味がわからない・自信がないときに、聞き返す言い方。難しい言葉や遠回しな言い方があれば、\n"
+    prompt += "  「すみません、〜というのは、〜ということでしょうか？」のように、自分の理解が合っているかを確かめる形にする\n"
+    prompt += "- later：すぐに答えられないときに、確認してから返事をすると伝える言い方\n"
+    prompt += "answer・ask_back・later の中身：\n"
+    prompt += "  ja は会議でそのまま声に出せる、短くてていねいな話し言葉（です・ます。1〜2文）、\n"
+    prompt += "  reading は ja 全部をひらがなで書いたもの（読み方）、translated は" + language + "訳。\n"
+    prompt += "大事な決まり：利用者しか知らないこと（進み具合・日付・数字・理由・賛成か反対か）は作らず、「〇〇」と書いて利用者が入れられるようにする。\n"
+    prompt += "注意：自動字幕なので聞き間違いがあることがある。前後の会話から正しい意味を考える。\n"
+    prompt += "\n会話：\n" + talk_text + "\n"
+    return prompt
+
+
+# ==================================================
+# 発言サポートを作る（会議中に「発言サポート」が押されたときに呼ばれる）
+#   戻り値: SupportAnswer。どのモデルも使えなければエラーになる
+# ==================================================
+def make_support(target_lang, my_name, talk_text):
+    prompt = make_support_prompt(target_lang, my_name, talk_text)
+    return ask_quick(prompt, SupportAnswer, "発言サポート")

@@ -10,6 +10,7 @@
                 ④ 画面の操作（「会議を開始」「会議を終了」「自分」ボタン）
                 ⑤ ★×（★＝重要、×＝わからない。あとで見直す・会議のまとめに使う）
                    ×を付けた字幕は、AI がすぐに解説する（むずかしい言葉・やさしい日本語・発言の意味）
+                   発言サポート（押すと、今聞かれていることと、日本語の言い方を3つ出す）
                 ⑥ 名前の通知（相手の字幕に自分の名前が出たら、黄色にして音で知らせる）
                 ⑦ 保存（会議を登録し、字幕・★× を30秒ごとと会議の終わりにサーバーへ送る）
                    会議の終わりに「まとめを見る」ボタンを出す（まとめ画面 minutes.html を開く）
@@ -43,6 +44,8 @@ const importantCountText = doc.querySelector("#importantCount");
 const xCountText = doc.querySelector("#xCount");
 const markList = doc.querySelector("#markList");
 const explainArea = doc.querySelector("#explainArea");
+const supportButton = doc.querySelector("#supportBtn");
+const supportArea = doc.querySelector("#supportArea");
 // ▲▲ 画面の部品を取得 ▲▲ -------------------------------
 
 // ▼▼ 設定値 ▼▼ -----------------------------------------
@@ -60,6 +63,24 @@ const LIST_CHARS = 40;         // ×の一覧に表示する原文の文字数
 const EXPLAIN_WAIT_MS = 5000;  // ×を押した字幕がまだ途中のとき、文が終わるまで待つ時間（ミリ秒）の上限
 const EXPLAIN_BEFORE_ROWS = 3; // ×の解説のために、前の字幕を何行 AI に渡すか（意味を考える参考）
 const EXPLAIN_GUIDE = "字幕の「×」を押すと、AI がその発言をここですぐに解説します。";
+const SUPPORT_ROWS = 8;        // 発言サポートで AI に渡す、最近の字幕の行数
+const SUPPORT_WAIT_MS = 2000;  // 発言サポートを押したとき、相手の文が終わるまで待つ時間（ミリ秒）の上限（急ぐので短くする）
+// AI が考えている間（数秒〜20秒）に、すぐ言える言葉。AI を使わないので、待たずに表示できる
+//   translated：訳（言語コードごと。言語を増やすときは、ここに足す）
+const INSTANT_REPLIES = [
+    {
+        label: "もう一度聞く",
+        ja: "すみません、もう一度お願いできますか？",
+        reading: "すみません、もういちど おねがいできますか？",
+        translated: { vi: "Xin lỗi, anh/chị có thể nói lại một lần nữa được không ạ?" },
+    },
+    {
+        label: "時間をもらう",
+        ja: "少し考えてから、お答えしてもいいですか？",
+        reading: "すこし かんがえてから、おこたえしても いいですか？",
+        translated: { vi: "Tôi xin phép suy nghĩ một chút rồi trả lời được không ạ?" },
+    },
+];
 const SAVE_INTERVAL_MS = 30000; // 字幕を保存する間隔（ミリ秒）＝30秒。ブラウザが止まっても、なくなるのは最大30秒分
 const RECORD_TYPE = "audio/webm;codecs=opus";   // 録音の形式（Chrome が録音できる形式。Gemini も読める）
 const RECORD_BITS = 32000;     // 録音の音質（1秒あたり32000ビット＝話し声には十分。1時間で約14MB）
@@ -693,6 +714,7 @@ startButton.onclick = async function () {
         selfButton.disabled = false;
         importantButton.disabled = false;
         unknownButton.disabled = false;
+        supportButton.disabled = false;
         saveTimer = setInterval(saveSubtitles, SAVE_INTERVAL_MS);   // 30秒ごとに保存する
         writeLog("会議を開始しました（相手の声：共有したタブ）");
     } catch (error) {
@@ -724,6 +746,8 @@ function endMeeting(message) {
     selfButton.disabled = true;
     importantButton.disabled = true;
     unknownButton.disabled = true;
+    supportButton.disabled = true;
+    highlightSupport(false);
     writeLog(message);
     
     // 【処理4】30秒ごとの保存を止めて、残りの字幕を保存し、会議を終了にする
@@ -1057,6 +1081,138 @@ function addTextLine(box, className, text) {
     box.appendChild(line);
 }
 
+// ---- 「発言サポート」：何か聞かれて困ったときに押す ----
+supportButton.onclick = async function () {
+    // 【処理1】字幕がまだなければ、何もしない
+    if (rows.length === 0) {
+        writeLog("まだ字幕がありません");
+        return;
+    }
+
+    // 【処理2】「考えています」と、すぐ言える言葉を出す（二重に押されないように、ボタンを押せなくする）
+    const id = meetingId;
+    supportButton.disabled = true;
+    highlightSupport(false);
+    showInstantReplies("AI が考えています… 急ぐときは、これを言えます。", "text-muted small");
+
+    // 【処理3】相手がまだ話している途中なら、文が終わるまで少しだけ待つ
+    const waitStart = Date.now();
+    const lastRow = rows[rows.length - 1];
+    while (isStillWriting(lastRow) === true && Date.now() - waitStart < SUPPORT_WAIT_MS) {
+        await waitMs(200);
+    }
+
+    try {
+        // 【処理4】最近の会話をバックエンドに送って、答えをもらう
+        const response = await fetch("/api/support", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+                target_language: langSelect.value,
+                my_name: myNameInput.value,
+                talk_text: getRecentTalk(),
+            }),
+        });
+        if (response.ok === false) {
+            throw new Error("発言サポートを作れませんでした（" + response.status + "）");
+        }
+        const result = await response.json();
+        // 待っている間に次の会議が始まっていたら、表示しない
+        if (id === meetingId) {
+            showSupport(result);
+        }
+    } catch (error) {
+        showInstantReplies("AI が混んでいます。もう一度押してください。急ぐときは、これを言えます。", "text-danger small");
+        writeLog(error.message);
+    }
+
+    // 【処理5】会議中なら、またボタンを押せるようにする
+    supportButton.disabled = endButton.disabled;
+};
+
+// 最近の字幕を「相手：…」「自分：…」の形でつなげる（古い順）
+function getRecentTalk() {
+    let text = "";
+    let start = rows.length - SUPPORT_ROWS;
+    if (start < 0) {
+        start = 0;
+    }
+    for (let i = start; i < rows.length; i++) {
+        text = text + rows[i].channel.name + "：" + rows[i].originalLine.textContent.trim() + "\n";
+    }
+    return text;
+}
+
+// 発言サポートの欄に、お知らせと、すぐ言える言葉（INSTANT_REPLIES）を出す
+function showInstantReplies(text, className) {
+    supportArea.innerHTML = "";
+    supportArea.classList.remove("d-none");
+    addTextLine(supportArea, className, text);
+    for (let i = 0; i < INSTANT_REPLIES.length; i++) {
+        const reply = INSTANT_REPLIES[i];
+        // 訳がない言語のときは、日本語と読み方だけ出す
+        let translated = reply.translated[langSelect.value];
+        if (translated === undefined) {
+            translated = "";
+        }
+        addReply(reply.label, "bg-secondary", { ja: reply.ja, reading: reply.reading, translated: translated });
+    }
+}
+
+// 発言サポートの答えを表示する
+function showSupport(result) {
+    supportArea.innerHTML = "";
+    supportArea.classList.remove("d-none");
+
+    // 【処理1】閉じるボタン
+    const closeButton = doc.createElement("button");
+    closeButton.type = "button";
+    closeButton.className = "btn-close float-end";
+    closeButton.ariaLabel = "閉じる";
+    closeButton.onclick = function () {
+        supportArea.classList.add("d-none");
+    };
+    supportArea.appendChild(closeButton);
+
+    // 【処理2】今聞かれていること（聞かれていないときは、今の話題）
+    let title = "今聞かれていること";
+    if (result.is_asked === false) {
+        title = "今は、あなたへの質問ではないようです（今の話題）";
+    }
+    addTextLine(supportArea, "text-muted small", title);
+    addTextLine(supportArea, "fw-bold", result.question_translated);
+    addTextLine(supportArea, "text-muted small mb-2", "「" + result.question_ja + "」");
+
+    // 【処理3】日本語の言い方を3つ（どれを言うかは、自分で選ぶ）
+    addReply("答える", "bg-primary", result.answer);
+    addReply("聞き返す", "bg-danger", result.ask_back);
+    addReply("確認してから答える", "bg-secondary", result.later);
+    addTextLine(supportArea, "text-muted small", "「〇〇」は、自分で言葉を入れてください。");
+}
+
+// 日本語の言い方を1つ表示する（ラベル → 日本語 → 読み方 → 訳）
+function addReply(label, color, reply) {
+    const box = doc.createElement("div");
+    box.className = "border-top py-2";
+    const badge = doc.createElement("span");
+    badge.className = "badge " + color;
+    badge.textContent = label;
+    box.appendChild(badge);
+    addTextLine(box, "fw-bold", reply.ja);
+    addTextLine(box, "text-muted small", reply.reading);
+    addTextLine(box, "small", reply.translated);
+    supportArea.appendChild(box);
+}
+
+// 名前が呼ばれたとき、発言サポートのボタンを目立たせる（value：true＝目立たせる、false＝元に戻す）
+function highlightSupport(value) {
+    if (value === true) {
+        supportButton.classList.replace("btn-outline-primary", "btn-primary");
+    } else {
+        supportButton.classList.replace("btn-primary", "btn-outline-primary");
+    }
+}
+
 // いちばん新しい相手の字幕に印を付ける（type："important"＝★、"unclear"＝×）
 function markLatest(type) {
     // 【処理1】相手の字幕がまだなければ、何もしない
@@ -1149,6 +1305,7 @@ function checkMyName(row) {
 
     // 【処理3】行を黄色にして、原文の前に「呼ばれた」の印を付ける
     row.called = true;
+    highlightSupport(true);     // 何か聞かれるかもしれないので、発言サポートを押しやすくする
     row.element.classList.add("bg-warning-subtle");
     const badge = doc.createElement("span");
     badge.className = "badge bg-warning text-dark me-2";
@@ -1317,6 +1474,8 @@ function clearSubtitles() {
     otherChannel.row = null;
     updateMarkList();               // ★×の一覧と件数も 0 に戻す
     updateExplainArea();            // ×の解説も空にする
+    supportArea.classList.add("d-none");    // 前の会議の発言サポートをかくす
+    highlightSupport(false);
     saveStatusText.textContent = "";
     minutesLink.classList.add("d-none");    // 前の会議の「まとめを見る」ボタンをかくす
 }
