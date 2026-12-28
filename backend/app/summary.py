@@ -5,6 +5,7 @@
                 2026/12/01  話題ごとの要点を追加（10分ずつ要点を出す → 全体を話題に分ける）
                 2026/12/22  会議中の×の解説を追加（×を押したら、その発言をすぐに解説する）
                             発言サポートを追加（今聞かれていることと、日本語の言い方を3つ出す）
+                            言いたいこと（ベトナム語）を、会議で言える日本語にする機能を追加
     作成者:     nguyen dinh thai
     内容:       会議の録音から、AI（Gemini）で「会議のまとめ」を作る（会議が終わったあと、裏で動く）
                 手順1. 録音を10分ずつに分けて（ffmpeg）、1つずつ AI で文字起こしする（話者つき）
@@ -24,6 +25,7 @@
 # ▼▼ ライブラリの読み込み ▼▼ ---------------------------
 # Python に最初から入っているもの
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -35,6 +37,14 @@ from dotenv import load_dotenv
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
+
+# ふりがな用の辞書（janome）。入っていなくても、ふりがなが出ないだけで、ほかの機能は動く
+try:
+    from janome.tokenizer import Tokenizer
+    tokenizer = Tokenizer()
+except ImportError:
+    tokenizer = None
+    print("ふりがな：janome が入っていないので、ふりがなは出ません（pip install janome で入ります）")
 
 # 自分で作ったもの
 from app.database import (
@@ -87,14 +97,14 @@ SHORT_RATIO = 0.5
 # 会議中の×の解説・発言サポートで使うモデル（上から順に試す）
 #   会議中はすぐに答えがほしいので、軽くて速い flash-lite を使う（12/22 の実測：1〜3秒。大きいモデルは混雑か10秒以上）
 #   混雑（503）は一瞬のことが多く、1秒後に聞き直すと使えることが多いので、2つの flash-lite を交互に試す
-#   まとめで先に使うモデル（3.6）とは別なので、無料枠の回数をまとめと取り合いにくい
+#   大きいモデル（3.6 など）は、無料枠だと1日20回まで（12/22 に確認）なので、まとめのために残しておく
 EXPLAIN_MODELS = [
     "gemini-flash-lite-latest",
     "gemini-3.5-flash-lite",
     "gemini-flash-lite-latest",
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemini-3.6-flash",
+    "gemini-3.5-flash-lite",
 ]
 EXPLAIN_RETRY_SEC = 1           # 失敗したとき、次のモデルを試すまで待つ秒数
 EXPLAIN_TIMEOUT_MS = 10000      # 1つのモデルを待つ時間（ミリ秒）。Gemini で決められるいちばん短い時間＝10秒
@@ -141,10 +151,9 @@ class UnclearItem(BaseModel):
     sentence_meaning: str   # その発言全体で言いたいこと（ベトナム語。字幕の訳がまちがっていてもわかるように）
 
 
-# 発言サポートで AI が返す答え
+# 発言サポート・「言いたいこと → 日本語」で AI が返す答え（ふりがなは、あとで辞書を使って付ける）
 class SupportReply(BaseModel):
     ja: str             # そのまま声に出せる日本語
-    reading: str        # 読み方（ひらがな）
     translated: str     # 意味（ベトナム語）
 
 
@@ -155,6 +164,12 @@ class SupportAnswer(BaseModel):
     answer: SupportReply        # 答える
     ask_back: SupportReply      # 聞き返す
     later: SupportReply         # 確認してから答える
+
+
+# 「言いたいこと → 日本語」で AI が返す答え
+class SayAnswer(BaseModel):
+    polite: SupportReply    # ていねいな言い方
+    short: SupportReply     # 短くて言いやすい言い方
 
 
 # 手順2で AI が返す答え（10分ぶんの要点）
@@ -1051,7 +1066,179 @@ def ask_quick(prompt, schema, label):
 # ==================================================
 def explain_unclear(target_lang, original_text, before_text):
     prompt = make_explain_prompt(target_lang, original_text, before_text)
-    return ask_quick(prompt, UnclearItem, "×の解説")
+    item = ask_quick(prompt, UnclearItem, "×の解説")
+    if target_lang == "vi":
+        item.sentence_meaning = fix_numbers(original_text, item.sentence_meaning)
+    return item
+
+
+# ==================================================
+# ふりがな：日本語の文を「文字と読み方」の部分に分ける
+#   例: "確認します" → [{"text": "確認", "reading": "かくにん"}, {"text": "します", "reading": ""}]
+#   ・読み方は AI ではなく、日本語の辞書（janome）で調べる
+#     （12/22 の実測：軽いモデルに書かせると「すこだたかい」「水曜日＝すようび」のような間違いがあった。
+#       声に出して読むものなので、正確な辞書を使うことにした）
+# ==================================================
+
+# 辞書の読み方では正しくならない言葉（2つ以上に分かれてしまう言葉など）
+READING_FIXES = {
+    "今日中": "きょうじゅう", "明日中": "あしたじゅう", "今週中": "こんしゅうちゅう", "来週中": "らいしゅうちゅう",
+    "一人": "ひとり", "二人": "ふたり",
+    "2日": "ふつか", "3日": "みっか", "4日": "よっか", "5日": "いつか", "6日": "むいか", "7日": "なのか",
+    "8日": "ようか", "9日": "ここのか", "10日": "とおか", "14日": "じゅうよっか", "20日": "はつか", "24日": "にじゅうよっか",
+}
+
+
+# カタカナをひらがなにする（例："カクニン" → "かくにん"）
+def to_hiragana(text):
+    result = ""
+    for char in text:
+        if "ァ" <= char <= "ヶ":
+            char = chr(ord(char) - 96)      # 文字コードで、カタカナはひらがなの 96 個うしろにある
+        result = result + char
+    return result
+
+
+# 漢字が入っているか
+def has_kanji(text):
+    for char in text:
+        if "一" <= char <= "龥" or char == "々":
+            return True
+    return False
+
+
+# 1つの言葉に読み方を付ける。送りがなの部分は分ける（例："進み"・"すすみ" → 進（すす）＋ み）
+def split_okurigana(word, reading):
+    # 【処理1】後ろから、同じひらがなの部分（送りがな）を数える
+    end = 0
+    while end < len(word) - 1 and end < len(reading) - 1 and to_hiragana(word[-1 - end]) == reading[-1 - end]:
+        end = end + 1
+    # 【処理2】前から、同じひらがなの部分（「お願い」の「お」など）を数える
+    start = 0
+    while start < len(word) - end - 1 and start < len(reading) - end - 1 and to_hiragana(word[start]) == reading[start]:
+        start = start + 1
+    # 【処理3】「前のひらがな」「漢字（読み方つき）」「送りがな」に分ける（空の部分は入れない）
+    parts = []
+    if start > 0:
+        parts.append({"text": word[:start], "reading": ""})
+    parts.append({"text": word[start:len(word) - end], "reading": reading[start:len(reading) - end]})
+    if end > 0:
+        parts.append({"text": word[len(word) - end:], "reading": ""})
+    return parts
+
+
+# 辞書を使って、文を部分に分ける
+def make_furigana(text):
+    # 【処理1】辞書がなければ、読み方なしで返す
+    if tokenizer is None:
+        return [{"text": text, "reading": ""}]
+
+    # 【処理2】文を言葉に分ける（例："来週確認します" → 来週／確認／し／ます）
+    words = []
+    for token in tokenizer.tokenize(text):
+        words.append({"text": token.surface, "reading": to_hiragana(token.reading)})
+
+    # 【処理3】1つずつ見て、漢字の言葉に読み方を付ける
+    parts = []
+    i = 0
+    while i < len(words):
+        word = words[i]["text"]
+        # 次の言葉とつなげると READING_FIXES にある言葉なら、そちらの読み方を使う（例："今日"＋"中"）
+        if i + 1 < len(words) and word + words[i + 1]["text"] in READING_FIXES:
+            word = word + words[i + 1]["text"]
+            parts.append({"text": word, "reading": READING_FIXES[word]})
+            i = i + 2
+            continue
+        # 数字のあとの「月」は「がつ」（例：9月）
+        if word == "月" and i > 0 and words[i - 1]["text"][-1].isdigit():
+            parts.append({"text": word, "reading": "がつ"})
+        elif has_kanji(word) is True and words[i]["reading"] != "*":
+            parts.extend(split_okurigana(word, words[i]["reading"]))
+        else:
+            parts.append({"text": word, "reading": ""})
+        i = i + 1
+    return parts
+
+
+# ==================================================
+# 数の直し：訳の「万・億」のまちがいを、計算で直す（ベトナム語だけ）
+#   例: 日本語「320万円」なのに、訳が「320 triệu yên」（＝3億2000万円）→「3,2 triệu yên」に直す
+#   ・AI に「320万＝3,2 triệu」と教えても、軽いモデルはまちがえることがあった（12/22 の実測）
+#     → 答えが1つに決まる計算なので、AI ではなくプログラムで直す
+# ==================================================
+
+# 数をベトナム語の言い方にする（例：3200000 → "3,2 triệu"、8477000000 → "8,477 tỷ"）
+def format_vietnamese(number):
+    if number >= 1000000000:
+        value = number / 1000000000
+        unit = " tỷ"
+    elif number >= 1000000:
+        value = number / 1000000
+        unit = " triệu"
+    else:
+        value = number / 1000
+        unit = " nghìn"
+    # 小数点は「,」にして、いらない 0 を消す（例：3.200 → 3,2）
+    text = "{:.3f}".format(value).rstrip("0").rstrip(".")
+    return text.replace(".", ",") + unit
+
+
+def fix_numbers(ja, translated):
+    # 【処理1】日本語から「84億7700万」「320万」「3億」のような数を探す
+    for match in re.finditer(r"(?:(\d+)億)?(?:(\d+)万)?", ja):
+        oku = match.group(1)
+        man = match.group(2)
+        if oku is None and man is None:
+            continue
+
+        # 【処理2】正しい数を計算する
+        number = 0
+        if oku is not None:
+            number = number + int(oku) * 100000000
+        if man is not None:
+            number = number + int(man) * 10000
+
+        # 【処理3】よくあるまちがい（億 → tỷ、万 → triệu と、そのまま置きかえた形）を作る
+        wrong = ""
+        if oku is not None:
+            wrong = oku + " tỷ"
+        if man is not None:
+            wrong = (wrong + " " + man + " triệu").strip()
+
+        # 【処理4】正しい言い方がもうあるなら、直さない（「1億円と100万円」の訳の「100 triệu」は1億のことなので）
+        correct = format_vietnamese(number)
+        if re.search(r"(?<![\d.,])" + re.escape(correct), translated) is not None:
+            continue
+
+        # 【処理5】訳の中にまちがいがあれば、正しい言い方に直す（前に数字が続くときは、別の数なので直さない）
+        translated = re.sub(r"(?<![\d.,])" + re.escape(wrong), correct, translated)
+    return translated
+
+
+# ==================================================
+# AI の答えの中の日本語（ja）全部に、ふりがな（parts）を付け、訳の数を直して、dict で返す
+# ==================================================
+def finish_replies(answer, target_lang):
+    data = answer.model_dump()
+    for key in data:
+        if isinstance(data[key], dict) and "ja" in data[key]:
+            reply = data[key]
+            reply["parts"] = make_furigana(reply["ja"])
+            if target_lang == "vi":
+                reply["translated"] = fix_numbers(reply["ja"], reply["translated"])
+    return data
+
+
+# ==================================================
+# 会議中の AI に共通の決まり：数の言い方
+#   （日本語の「万・億」とベトナム語の「nghìn・triệu・tỷ」は区切りが違い、軽いモデルがよくまちがえるため）
+# ==================================================
+def make_number_rule(target_lang):
+    if target_lang != "vi":
+        return ""
+    rule = "・数の言い方（日本語 → ベトナム語）：1万＝10 nghìn、10万＝100 nghìn、100万＝1 triệu、280万＝2,8 triệu、320万＝3,2 triệu、"
+    rule += "1000万＝10 triệu、1億＝100 triệu、10億＝1 tỷ。\n"
+    return rule
 
 
 # ==================================================
@@ -1074,14 +1261,16 @@ def make_support_prompt(target_lang, my_name, talk_text):
     prompt += "- question_ja：聞かれている文を、字幕からそのまま短く抜き出す（false のときは、今の話題を日本語で1文）\n"
     prompt += "- question_translated：何を聞かれているか・何を求められているかを" + language + "で1〜2文（false のときは、今の話題）。\n"
     prompt += "  「それ」「そのへん」などは、前の会話から何のことかを入れて書く。遠回しな言い方は、本当に言いたいことを書く\n"
-    prompt += "- answer：自分の考えや状況を言って、質問に答えるときの言い方（「確認します」だけにしない）\n"
+    prompt += "- answer：自分の考えや状況を言って、質問に答えるときの言い方（「確認します」だけにしない）。\n"
+    prompt += "  意見を聞かれたときは、賛成か反対かを決めずに「私は〇〇だと思います。理由は〇〇です。」のように空ける\n"
     prompt += "- ask_back：意味がわからない・自信がないときに、聞き返す言い方。難しい言葉や遠回しな言い方があれば、\n"
     prompt += "  「すみません、〜というのは、〜ということでしょうか？」のように、自分の理解が合っているかを確かめる形にする\n"
-    prompt += "- later：すぐに答えられないときに、確認してから返事をすると伝える言い方\n"
+    prompt += "- later：すぐに答えられないときに、確認してから返事をすると伝える言い方（いつ返事するかは「〇〇までに」と空ける）\n"
     prompt += "answer・ask_back・later の中身：\n"
     prompt += "  ja は会議でそのまま声に出せる、短くてていねいな話し言葉（です・ます。1〜2文）、\n"
-    prompt += "  reading は ja 全部をひらがなで書いたもの（読み方）、translated は" + language + "訳。\n"
+    prompt += "  translated は" + language + "訳。\n"
     prompt += "大事な決まり：利用者しか知らないこと（進み具合・日付・数字・理由・賛成か反対か）は作らず、「〇〇」と書いて利用者が入れられるようにする。\n"
+    prompt += make_number_rule(target_lang)
     prompt += "注意：自動字幕なので聞き間違いがあることがある。前後の会話から正しい意味を考える。\n"
     prompt += "\n会話：\n" + talk_text + "\n"
     return prompt
@@ -1089,8 +1278,56 @@ def make_support_prompt(target_lang, my_name, talk_text):
 
 # ==================================================
 # 発言サポートを作る（会議中に「発言サポート」が押されたときに呼ばれる）
-#   戻り値: SupportAnswer。どのモデルも使えなければエラーになる
+#   戻り値: SupportAnswer の dict（日本語にふりがな付き）。どのモデルも使えなければエラーになる
 # ==================================================
 def make_support(target_lang, my_name, talk_text):
     prompt = make_support_prompt(target_lang, my_name, talk_text)
-    return ask_quick(prompt, SupportAnswer, "発言サポート")
+    answer = ask_quick(prompt, SupportAnswer, "発言サポート")
+    if target_lang == "vi":
+        answer.question_translated = fix_numbers(answer.question_ja, answer.question_translated)
+    return finish_replies(answer, target_lang)
+
+
+# ==================================================
+# 言いたいこと → 日本語：AI に送るプロンプトを作る
+#   引数:   target_lang  利用者の言語コード（例: "vi"）
+#           talk_text    最近の会話（言葉をそろえるための参考。会議の前などで、なければ空の文字）
+#           say_text     利用者が言いたいこと（利用者の言語）
+# ==================================================
+def make_say_prompt(target_lang, talk_text, say_text):
+    language = LANGUAGE_NAMES.get(target_lang, target_lang)
+    if talk_text.strip() == "":
+        talk_text = "（なし）"
+
+    prompt = ""
+    prompt += "日本語の会議に参加している" + language + "話者が、言いたいことを" + language + "で書きました。\n"
+    prompt += "会議でそのまま声に出せる日本語にして、次の内容を JSON で書いてください。\n"
+    prompt += "- polite：ていねいで自然な言い方（です・ます。むずかしすぎる敬語は使わない。1〜3文）\n"
+    prompt += "- short：同じ内容を、短くて言いやすくした言い方（です・ます。1〜2文）\n"
+    prompt += "polite・short の中身：ja は日本語、\n"
+    prompt += "  translated は ja だけを見て、必ず" + language + "に訳し直したもの。言いたいことの文を写さない\n"
+    prompt += "  （日本語にしたときに意味が変わっていないか、本人が確かめるため。ja にない言葉は書かない）。\n"
+    prompt += "大事な決まり：\n"
+    prompt += "・書かれていないことを足さない。書かれていることを落とさない。\n"
+    prompt += "・数字・金額の単位・日付・曜日・人の名前・「まだ」「できない」などの否定をまちがえない。\n"
+    prompt += "・確かさを変えない：「たぶん・おそらく・〜と思う」（chắc, có lẽ など）は、short でも必ず残す（約束したように聞こえるため）。\n"
+    prompt += "・khách hàng は「お客様」、自分の会社は「弊社」とする。\n"
+    prompt += "・くだけた書き方や強い言い方は、意味を変えずに、会議に合うていねいな言い方にする。\n"
+    prompt += "・" + language + "は、声調の記号なしや、まちがった綴りで書かれていることがある。会話の流れから正しい意味を考える。\n"
+    prompt += "・会話に出てきた製品名・仕事の言葉があれば、同じ言葉を使う。\n"
+    if target_lang == "vi":
+        prompt += "・ベトナム語の曜日：thứ 2＝月曜日、thứ 3＝火曜日、thứ 4＝水曜日、thứ 5＝木曜日、thứ 6＝金曜日、thứ 7＝土曜日。\n"
+    prompt += make_number_rule(target_lang)
+    prompt += "\n会議の最近の会話（参考）：\n" + talk_text + "\n"
+    prompt += "\n言いたいこと：\n" + say_text + "\n"
+    return prompt
+
+
+# ==================================================
+# 言いたいこと（ベトナム語など）を、会議で言える日本語にする
+#   戻り値: SayAnswer の dict（日本語にふりがな付き）。どのモデルも使えなければエラーになる
+# ==================================================
+def make_say(target_lang, talk_text, say_text):
+    prompt = make_say_prompt(target_lang, talk_text, say_text)
+    answer = ask_quick(prompt, SayAnswer, "言いたいこと")
+    return finish_replies(answer, target_lang)

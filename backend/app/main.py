@@ -10,6 +10,7 @@
                 ・POST /api/meetings/{id}/subtitles  字幕をまとめて保存する
                 ・POST /api/explain                  ×を付けた発言を、AI がすぐに解説する（会議中）
                 ・POST /api/support                  今聞かれていることと、日本語の言い方を返す（会議中の発言サポート）
+                ・POST /api/say                      言いたいこと（ベトナム語）を、会議で言える日本語にする
                 ・POST /api/meetings/{id}/end        会議を終了して、まとめ作りを始める（裏で動く）
                 ・POST /api/meetings/{id}/summary    まとめを作り直す（失敗したときなど）
                 ・POST /api/meetings/{id}/audio      会議の録音ファイルを受け取って保存する
@@ -38,7 +39,7 @@ from app.database import (
     set_meeting_status,
 )
 from app.live_token import create_live_token
-from app.summary import explain_unclear, make_summary, make_support
+from app.summary import explain_unclear, make_say, make_summary, make_support
 # ▲▲ ライブラリの読み込み ▲▲ ---------------------------
 
 
@@ -287,6 +288,41 @@ def support(body: SupportRequest):
     # 【処理2】AI に考えてもらって返す（どのモデルも使えないときは 503 エラーを返す）
     try:
         return make_support(body.target_language, body.my_name, body.talk_text)
+    except Exception:
+        raise HTTPException(status_code=503, detail="AI が混んでいます。少し待ってから、もう一度押してください")
+
+
+# ==================================================
+# POST /api/say
+# 言いたいこと（ベトナム語）を、会議でそのまま言える日本語にする
+#   ・その場で使うものなので、DB には保存しない
+# ==================================================
+
+# 言いたいことの長さの上限（画面の入力欄の maxlength と同じ）
+SAY_MAX_CHARS = 300
+
+
+# POST で受け取る JSON の形
+class SayRequest(BaseModel):
+    target_language: str    # 利用者の言語コード（訳す言語と同じ）
+    talk_text: str = ""     # 最近の会話（参考。会議の前なら空でよい）
+    say_text: str           # 言いたいこと
+
+
+@app.post("/api/say")
+def say(body: SayRequest):
+    # 【処理1】対応していない言語・空・長すぎるときは 400 エラーを返す
+    if is_supported_language(body.target_language) is False:
+        raise HTTPException(status_code=400, detail="対応していない言語です")
+    say_text = body.say_text.strip()
+    if say_text == "":
+        raise HTTPException(status_code=400, detail="言いたいことを入力してください")
+    if len(say_text) > SAY_MAX_CHARS:
+        raise HTTPException(status_code=400, detail=str(SAY_MAX_CHARS) + " 文字までで入力してください")
+
+    # 【処理2】AI に日本語にしてもらって返す（どのモデルも使えないときは 503 エラーを返す）
+    try:
+        return make_say(body.target_language, body.talk_text, say_text)
     except Exception:
         raise HTTPException(status_code=503, detail="AI が混んでいます。少し待ってから、もう一度押してください")
 

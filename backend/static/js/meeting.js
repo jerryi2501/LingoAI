@@ -11,6 +11,7 @@
                 ⑤ ★×（★＝重要、×＝わからない。あとで見直す・会議のまとめに使う）
                    ×を付けた字幕は、AI がすぐに解説する（むずかしい言葉・やさしい日本語・発言の意味）
                    発言サポート（押すと、今聞かれていることと、日本語の言い方を3つ出す）
+                   言いたいこと（ベトナム語で書くと、会議で言える日本語にする）
                 ⑥ 名前の通知（相手の字幕に自分の名前が出たら、黄色にして音で知らせる）
                 ⑦ 保存（会議を登録し、字幕・★× を30秒ごとと会議の終わりにサーバーへ送る）
                    会議の終わりに「まとめを見る」ボタンを出す（まとめ画面 minutes.html を開く）
@@ -46,6 +47,10 @@ const markList = doc.querySelector("#markList");
 const explainArea = doc.querySelector("#explainArea");
 const supportButton = doc.querySelector("#supportBtn");
 const supportArea = doc.querySelector("#supportArea");
+const sayForm = doc.querySelector("#sayForm");
+const sayInput = doc.querySelector("#sayInput");
+const sayButton = doc.querySelector("#sayBtn");
+const sayArea = doc.querySelector("#sayArea");
 // ▲▲ 画面の部品を取得 ▲▲ -------------------------------
 
 // ▼▼ 設定値 ▼▼ -----------------------------------------
@@ -66,18 +71,23 @@ const EXPLAIN_GUIDE = "字幕の「×」を押すと、AI がその発言をこ�
 const SUPPORT_ROWS = 8;        // 発言サポートで AI に渡す、最近の字幕の行数
 const SUPPORT_WAIT_MS = 2000;  // 発言サポートを押したとき、相手の文が終わるまで待つ時間（ミリ秒）の上限（急ぐので短くする）
 // AI が考えている間（数秒〜20秒）に、すぐ言える言葉。AI を使わないので、待たずに表示できる
+//   parts：文を部分に分けたもの（reading があれば、漢字の上にふりがなを付ける）
 //   translated：訳（言語コードごと。言語を増やすときは、ここに足す）
 const INSTANT_REPLIES = [
     {
         label: "もう一度聞く",
-        ja: "すみません、もう一度お願いできますか？",
-        reading: "すみません、もういちど おねがいできますか？",
+        parts: [
+            { text: "すみません、もう", reading: "" }, { text: "一度", reading: "いちど" },
+            { text: "お", reading: "" }, { text: "願", reading: "ねが" }, { text: "いできますか？", reading: "" },
+        ],
         translated: { vi: "Xin lỗi, anh/chị có thể nói lại một lần nữa được không ạ?" },
     },
     {
         label: "時間をもらう",
-        ja: "少し考えてから、お答えしてもいいですか？",
-        reading: "すこし かんがえてから、おこたえしても いいですか？",
+        parts: [
+            { text: "少", reading: "すこ" }, { text: "し", reading: "" }, { text: "考", reading: "かんが" },
+            { text: "えてから、お", reading: "" }, { text: "答", reading: "こた" }, { text: "えしてもいいですか？", reading: "" },
+        ],
         translated: { vi: "Tôi xin phép suy nghĩ một chút rồi trả lời được không ạ?" },
     },
 ];
@@ -1155,7 +1165,7 @@ function showInstantReplies(text, className) {
         if (translated === undefined) {
             translated = "";
         }
-        addReply(reply.label, "bg-secondary", { ja: reply.ja, reading: reply.reading, translated: translated });
+        addReply(supportArea, reply.label, "bg-secondary", { parts: reply.parts, translated: translated });
     }
 }
 
@@ -1165,14 +1175,7 @@ function showSupport(result) {
     supportArea.classList.remove("d-none");
 
     // 【処理1】閉じるボタン
-    const closeButton = doc.createElement("button");
-    closeButton.type = "button";
-    closeButton.className = "btn-close float-end";
-    closeButton.ariaLabel = "閉じる";
-    closeButton.onclick = function () {
-        supportArea.classList.add("d-none");
-    };
-    supportArea.appendChild(closeButton);
+    addCloseButton(supportArea);
 
     // 【処理2】今聞かれていること（聞かれていないときは、今の話題）
     let title = "今聞かれていること";
@@ -1184,24 +1187,115 @@ function showSupport(result) {
     addTextLine(supportArea, "text-muted small mb-2", "「" + result.question_ja + "」");
 
     // 【処理3】日本語の言い方を3つ（どれを言うかは、自分で選ぶ）
-    addReply("答える", "bg-primary", result.answer);
-    addReply("聞き返す", "bg-danger", result.ask_back);
-    addReply("確認してから答える", "bg-secondary", result.later);
-    addTextLine(supportArea, "text-muted small", "「〇〇」は、自分で言葉を入れてください。");
+    addReply(supportArea, "答える", "bg-primary", result.answer);
+    addReply(supportArea, "聞き返す", "bg-danger", result.ask_back);
+    addReply(supportArea, "確認してから答える", "bg-secondary", result.later);
+    addTextLine(supportArea, "text-muted small", "「〇〇」は、自分で言葉を入れてください。上の「言いたいこと」に書けば、日本語にできます。");
 }
 
-// 日本語の言い方を1つ表示する（ラベル → 日本語 → 読み方 → 訳）
-function addReply(label, color, reply) {
+// ---- 「日本語にする」：言いたいこと（ベトナム語）を、会議で言える日本語にする ----
+//   会議の前でも使える（言うことを、先に準備できるように）
+sayForm.onsubmit = async function (event) {
+    // 【処理1】ページが読み直されるのを止める（フォームの元の動き）
+    event.preventDefault();
+    const text = sayInput.value.trim();
+    if (text === "") {
+        return;
+    }
+
+    // 【処理2】「作っています」を出す（二重に押されないように、ボタンを押せなくする）
+    sayButton.disabled = true;
+    sayArea.innerHTML = "";
+    sayArea.classList.remove("d-none");
+    addTextLine(sayArea, "text-muted small", "AI が日本語にしています…");
+
+    try {
+        // 【処理3】言いたいことと最近の会話をバックエンドに送って、日本語をもらう
+        const response = await fetch("/api/say", {
+            method: "POST",
+            headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({
+                target_language: langSelect.value,
+                talk_text: getRecentTalk(),
+                say_text: text,
+            }),
+        });
+        if (response.ok === false) {
+            throw new Error("日本語にできませんでした（" + response.status + "）");
+        }
+        showSay(text, await response.json());
+    } catch (error) {
+        sayArea.innerHTML = "";
+        addTextLine(sayArea, "text-danger small", "AI が混んでいます。もう一度「日本語にする」を押してください。");
+        writeLog(error.message);
+    }
+    sayButton.disabled = false;
+};
+
+// 入力欄で Enter を押したら「日本語にする」（Shift + Enter は改行）
+//   isComposing：日本語・ベトナム語の入力ソフトで文字を変換している途中なら、何もしない
+sayInput.onkeydown = function (event) {
+    if (event.key === "Enter" && event.shiftKey === false && event.isComposing === false) {
+        event.preventDefault();
+        if (sayButton.disabled === false) {
+            sayForm.requestSubmit();
+        }
+    }
+};
+
+// 「言いたいこと」の日本語を表示する（書いた文は入力欄に残す。直して、もう一度できるように）
+function showSay(text, result) {
+    sayArea.innerHTML = "";
+    addCloseButton(sayArea);
+    addTextLine(sayArea, "text-muted small mb-2", "「" + text + "」");
+    addReply(sayArea, "ていねいに言う", "bg-primary", result.polite);
+    addReply(sayArea, "短く言う", "bg-success", result.short);
+    addTextLine(sayArea, "text-muted small", "訳は参考です。数字・日付や「たぶん」などが合っているか、日本語のほうで確かめてください。");
+}
+
+// 閉じるボタン（×）を、欄の右上に付ける
+function addCloseButton(area) {
+    const closeButton = doc.createElement("button");
+    closeButton.type = "button";
+    closeButton.className = "btn-close float-end";
+    closeButton.ariaLabel = "閉じる";
+    closeButton.onclick = function () {
+        area.classList.add("d-none");
+    };
+    area.appendChild(closeButton);
+}
+
+// 日本語の言い方を1つ表示する（ラベル → ふりがな付きの日本語 → 訳）
+//   area：入れる場所、reply.parts：文を部分に分けたもの
+function addReply(area, label, color, reply) {
     const box = doc.createElement("div");
     box.className = "border-top py-2";
     const badge = doc.createElement("span");
     badge.className = "badge " + color;
     badge.textContent = label;
     box.appendChild(badge);
-    addTextLine(box, "fw-bold", reply.ja);
-    addTextLine(box, "text-muted small", reply.reading);
+    box.appendChild(createFuriganaLine(reply.parts));
     addTextLine(box, "small", reply.translated);
-    supportArea.appendChild(box);
+    area.appendChild(box);
+}
+
+// ふりがな付きの1行を作る（<ruby>漢字<rt>読み方</rt></ruby> の形）
+function createFuriganaLine(parts) {
+    const line = doc.createElement("div");
+    line.className = "fw-bold fs-6 lh-lg mt-1";
+    for (let i = 0; i < parts.length; i++) {
+        if (parts[i].reading === "") {
+            line.appendChild(doc.createTextNode(parts[i].text));
+        } else {
+            const ruby = doc.createElement("ruby");
+            ruby.textContent = parts[i].text;
+            const rt = doc.createElement("rt");
+            rt.textContent = parts[i].reading;
+            ruby.appendChild(rt);
+            line.appendChild(ruby);
+        }
+    }
+    return line;
 }
 
 // 名前が呼ばれたとき、発言サポートのボタンを目立たせる（value：true＝目立たせる、false＝元に戻す）

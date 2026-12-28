@@ -5,3 +5,4 @@ uvicorn[standard]    # FastAPI を動かすサーバー
 google-genai         # Gemini API を使うための Google 公式ライブラリ
 python-dotenv        # .env ファイルから APIキーを読み込む
 mysql-connector-python   # MySQL に接続する（MySQL 公式のドライバ。Java の Connector/J と同じ会社）
+janome               # 日本語の辞書（発言サポートの漢字に、ふりがなを付ける）
